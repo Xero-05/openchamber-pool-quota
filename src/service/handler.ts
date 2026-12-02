@@ -5,20 +5,26 @@ import {
   type QuotaProviderResult,
 } from '@openchamber/sdk';
 import {
+  deleteBoard,
+  getActiveBoard,
+  getEnabledBoards,
   loadConfig,
   normalizeBoardUrl,
+  resolveBoards,
   saveConfig,
+  setActiveBoard,
   toPublicConfig,
+  upsertBoard,
 } from '../shared/config.ts';
-import type { PanelStateResponse, PoolQuotaConfig } from '../shared/types.ts';
+import type { PanelStateResponse, PoolBoardConfig, PoolQuotaConfig } from '../shared/types.ts';
 import {
   clearBoardCache,
   fetchAntigravityHistory,
   fetchBoardSnapshot,
 } from './client.ts';
 import { negotiatePanelHistory, negotiatePanelState } from './panel-projection.ts';
-import { buildQuotaErrorData, buildQuotaUsageData } from './quota-view.ts';
-import { buildStatusErrorView, buildStatusView } from './status-view.ts';
+import { buildMultiBoardQuotaUsageData } from './quota-view.ts';
+import { buildMultiBoardStatusView } from './status-view.ts';
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -59,11 +65,15 @@ export interface ServiceHandlerOptions {
   serviceToken: string;
   loadConfigFn?: () => PoolQuotaConfig;
   saveConfigFn?: typeof saveConfig;
+  upsertBoardFn?: typeof upsertBoard;
+  deleteBoardFn?: typeof deleteBoard;
+  setActiveBoardFn?: typeof setActiveBoard;
 }
 
 export const buildPanelState = async (
   cfg: PoolQuotaConfig,
   options: {
+    boardId?: string | null;
     force?: boolean;
     fresh?: boolean;
     historyWindow?: '5h' | '7d';
@@ -72,10 +82,13 @@ export const buildPanelState = async (
     clientHrev?: string | null;
   } = {},
 ): Promise<PanelStateResponse> => {
-  const snapRes = await fetchBoardSnapshot(cfg, { force: options.force, fresh: options.fresh });
+  const activeBoard = getActiveBoard(cfg, options.boardId);
+  const publicConfig = toPublicConfig(cfg, activeBoard.id);
+
+  const snapRes = await fetchBoardSnapshot(activeBoard, { force: options.force, fresh: options.fresh });
   if (!snapRes.ok) {
     return {
-      config: toPublicConfig(cfg),
+      config: publicConfig,
       snapshot: null,
       history: null,
       error: snapRes.message,
@@ -87,7 +100,7 @@ export const buildPanelState = async (
   let history = null;
   const firstAccountId = snapRes.data.antigravity?.accounts?.[0]?.id;
   if (firstAccountId) {
-    const histRes = await fetchAntigravityHistory(cfg, {
+    const histRes = await fetchAntigravityHistory(activeBoard, {
       accountId: firstAccountId,
       window: options.historyWindow ?? '5h',
       range: options.historyRange ?? (options.historyWindow === '7d' ? '7d' : '24h'),
@@ -99,7 +112,7 @@ export const buildPanelState = async (
   }
 
   return negotiatePanelState({
-    publicConfig: toPublicConfig(cfg),
+    publicConfig,
     snapshot: snapRes.data,
     history,
     fetchedAtMs: snapRes.fetchedAtMs,
@@ -112,6 +125,9 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
   const { serviceToken } = options;
   const getConfig = options.loadConfigFn ?? (() => loadConfig());
   const persistConfig = options.saveConfigFn ?? saveConfig;
+  const persistUpsertBoard = options.upsertBoardFn ?? upsertBoard;
+  const persistDeleteBoard = options.deleteBoardFn ?? deleteBoard;
+  const persistSetActiveBoard = options.setActiveBoardFn ?? setActiveBoard;
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (req.headers.authorization !== `Bearer ${serviceToken}`) {
@@ -128,7 +144,7 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       return;
     }
 
-    // Native OpenChamber Usage / Quota Provider wire endpoint
+    // Native OpenChamber Usage / Quota Provider wire endpoint (aggregates ALL enabled boards!)
     if (pathname === QUOTA_PROVIDER_PATH && method === 'POST') {
       const raw = await readBody(req);
       const request = readQuotaProviderRequest(raw);
@@ -137,10 +153,17 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
         return;
       }
       const cfg = getConfig();
-      const snapRes = await fetchBoardSnapshot(cfg);
-      const result: QuotaProviderResult = snapRes.ok
-        ? { ok: true, data: buildQuotaUsageData(snapRes.data, cfg) }
-        : { ok: true, data: buildQuotaErrorData(snapRes.message) };
+      const boards = getEnabledBoards(cfg);
+      const entries = await Promise.all(
+        boards.map(async (board) => ({
+          board,
+          result: await fetchBoardSnapshot(board),
+        })),
+      );
+      const result: QuotaProviderResult = {
+        ok: true,
+        data: buildMultiBoardQuotaUsageData(entries, cfg),
+      };
       sendJson(res, 200, result);
       return;
     }
@@ -148,22 +171,28 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
     // Native Work Status section source endpoint
     if (pathname === '/status' && method === 'GET') {
       const cfg = getConfig();
-      const snapRes = await fetchBoardSnapshot(cfg);
-      if (!snapRes.ok) {
-        sendJson(res, 200, buildStatusErrorView(cfg, snapRes.message, snapRes.code));
-        return;
+      const boards = getEnabledBoards(cfg);
+      const activeBoard = getActiveBoard(cfg);
+      const entries = await Promise.all(
+        boards.map(async (board) => ({
+          board,
+          result: await fetchBoardSnapshot(board),
+        })),
+      );
+      let activeHistory = null;
+      const activeEntry = entries.find((e) => e.board.id === activeBoard.id) ?? entries[0];
+      if (activeEntry?.result.ok) {
+        const firstAccountId = activeEntry.result.data.antigravity?.accounts?.[0]?.id;
+        if (firstAccountId) {
+          const histRes = await fetchAntigravityHistory(activeEntry.board, {
+            accountId: firstAccountId,
+            window: '5h',
+            range: '24h',
+          });
+          if (histRes.ok) activeHistory = histRes.data;
+        }
       }
-      let history = null;
-      const firstAccountId = snapRes.data.antigravity?.accounts?.[0]?.id;
-      if (firstAccountId) {
-        const histRes = await fetchAntigravityHistory(cfg, {
-          accountId: firstAccountId,
-          window: '5h',
-          range: '24h',
-        });
-        if (histRes.ok) history = histRes.data;
-      }
-      sendJson(res, 200, buildStatusView(snapRes.data, history, cfg));
+      sendJson(res, 200, buildMultiBoardStatusView(entries, activeEntry?.board ?? activeBoard, activeHistory, cfg));
       return;
     }
 
@@ -173,18 +202,33 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       const value = typeof body.value === 'string' ? body.value : undefined;
       if (actionId === 'toggle-ais') {
         const current = getConfig();
+        const activeBoard = getActiveBoard(current);
         const nextShowAis = value !== undefined
           ? (value === 'on' || value === 'true')
-          : !current.showAis;
-        persistConfig({ showAis: nextShowAis });
-        clearBoardCache();
+          : !activeBoard.showAis;
+        persistConfig({ boardId: activeBoard.id, showAis: nextShowAis });
+        clearBoardCache(activeBoard);
         sendJson(res, 200, { ok: true, showAis: nextShowAis });
+        return;
+      }
+      if (actionId === 'cycle-board') {
+        const current = getConfig();
+        const boards = getEnabledBoards(current);
+        if (boards.length > 1) {
+          const curIdx = boards.findIndex((b) => b.id === getActiveBoard(current).id);
+          const nextBoard = boards[(curIdx + 1) % boards.length]!;
+          persistSetActiveBoard(nextBoard.id);
+          sendJson(res, 200, { ok: true, activeBoardId: nextBoard.id });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
       if (actionId === 'refresh') {
         clearBoardCache();
         const cfg = getConfig();
-        await fetchBoardSnapshot(cfg, { force: true, fresh: true });
+        const boards = getEnabledBoards(cfg);
+        await Promise.all(boards.map((b) => fetchBoardSnapshot(b, { force: true, fresh: true })));
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -200,8 +244,10 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       const historyRange = parsedUrl.searchParams.get('range') || (historyWindow === '7d' ? '7d' : '24h');
       const clientRev = parsedUrl.searchParams.get('rev');
       const clientHrev = parsedUrl.searchParams.get('hrev');
+      const boardId = parsedUrl.searchParams.get('board');
       const cfg = getConfig();
       const state = await buildPanelState(cfg, {
+        boardId,
         force: refresh,
         fresh: refresh,
         historyWindow,
@@ -213,9 +259,117 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       return;
     }
 
+    if (pathname === '/panel/boards/select' && method === 'POST') {
+      const body = parseJsonObject(await readBody(req));
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!id) {
+        sendJson(res, 400, { error: 'missing board id' });
+        return;
+      }
+      const nextCfg = persistSetActiveBoard(id);
+      const state = await buildPanelState(nextCfg, { boardId: id, force: false, fresh: false });
+      sendJson(res, 200, state);
+      return;
+    }
+
+    if (pathname === '/panel/boards/delete' && method === 'POST') {
+      const body = parseJsonObject(await readBody(req));
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!id) {
+        sendJson(res, 400, { error: 'missing board id' });
+        return;
+      }
+      try {
+        const nextCfg = persistDeleteBoard(id);
+        clearBoardCache();
+        const state = await buildPanelState(nextCfg, { force: false, fresh: false });
+        sendJson(res, 200, state);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : '删除失败' });
+      }
+      return;
+    }
+
+    if (pathname === '/panel/boards' && method === 'POST') {
+      const body = parseJsonObject(await readBody(req));
+      const current = getConfig();
+      const existingId = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : undefined;
+      const existing = existingId ? resolveBoards(current).find((b) => b.id === existingId) : undefined;
+      const rawUrl = typeof body.url === 'string' && body.url.trim()
+        ? body.url.trim()
+        : (existing?.url ?? '');
+      if (!rawUrl) {
+        sendJson(res, 400, { ok: false, message: '请输入看板地址 URL' });
+        return;
+      }
+      let normalizedUrl: string;
+      try {
+        normalizedUrl = normalizeBoardUrl(rawUrl);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, message: err instanceof Error ? err.message : '看板地址格式无效' });
+        return;
+      }
+      const clearPasscode = body.clearPasscode === true;
+      const candidatePasscode = clearPasscode
+        ? ''
+        : (typeof body.passcode === 'string' && body.passcode.length > 0
+          ? body.passcode
+          : (existing?.passcode ?? ''));
+      const candidateShowAis = typeof body.showAis === 'boolean' ? body.showAis : (existing?.showAis ?? true);
+      const candidateEnabled = typeof body.enabled === 'boolean' ? body.enabled : (existing?.enabled ?? true);
+      const testFirst = body.testFirst !== false;
+
+      let testSummary = '已保存看板配置';
+      if (testFirst) {
+        const snapRes = await fetchBoardSnapshot(
+          { url: normalizedUrl, passcode: candidatePasscode },
+          { force: true, fresh: false, timeoutMs: 8_000 },
+        );
+        if (!snapRes.ok) {
+          sendJson(res, 200, { ok: false, code: snapRes.code, message: snapRes.message });
+          return;
+        }
+        const agAccounts = snapRes.data.antigravity?.summary?.active_accounts ?? snapRes.data.antigravity?.accounts?.length ?? 0;
+        const aisReady = snapRes.data.aistudio?.account_counts?.ready ?? 0;
+        const aisEnabled = snapRes.data.aistudio?.account_counts?.enabled ?? 0;
+        testSummary = aisEnabled > 0
+          ? `连接成功：AG ${agAccounts} 号 · AIS ${aisReady}/${aisEnabled} 号就绪`
+          : `连接成功：AG ${agAccounts} 号`;
+      }
+
+      const { config: nextCfg, board: savedBoard } = persistUpsertBoard({
+        id: existingId,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        url: normalizedUrl,
+        passcode: candidatePasscode,
+        clearPasscode,
+        showAis: candidateShowAis,
+        enabled: candidateEnabled,
+        setActive: body.setActive !== false,
+      });
+      clearBoardCache();
+      sendJson(res, 200, {
+        ok: true,
+        saved: true,
+        boardId: savedBoard.id,
+        summary: testSummary,
+        config: toPublicConfig(nextCfg, savedBoard.id),
+      });
+      return;
+    }
+
     if (pathname === '/panel/config' && method === 'POST') {
       const body = parseJsonObject(await readBody(req));
-      const patch: Partial<{ url: string; passcode: string; showAis: boolean; compactQuota: boolean; clearPasscode: boolean }> = {};
+      const patch: Parameters<typeof saveConfig>[0] = {};
+      if (typeof body.boardId === 'string' && body.boardId.trim()) {
+        patch.boardId = body.boardId.trim();
+      }
+      if (typeof body.activeBoardId === 'string' && body.activeBoardId.trim()) {
+        patch.activeBoardId = body.activeBoardId.trim();
+      }
+      if (typeof body.name === 'string' && body.name.trim()) {
+        patch.name = body.name.trim();
+      }
       if (typeof body.url === 'string') {
         patch.url = normalizeBoardUrl(body.url);
       }
@@ -228,12 +382,15 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       if (typeof body.showAis === 'boolean') {
         patch.showAis = body.showAis;
       }
+      if (typeof body.enabled === 'boolean') {
+        patch.enabled = body.enabled;
+      }
       if (typeof body.compactQuota === 'boolean') {
         patch.compactQuota = body.compactQuota;
       }
       const nextCfg = persistConfig(patch);
       clearBoardCache();
-      const state = await buildPanelState(nextCfg, { force: true, fresh: false });
+      const state = await buildPanelState(nextCfg, { boardId: patch.boardId ?? patch.activeBoardId, force: true, fresh: false });
       sendJson(res, 200, state);
       return;
     }
@@ -241,21 +398,25 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
     if (pathname === '/panel/test' && method === 'POST') {
       const body = parseJsonObject(await readBody(req));
       const current = getConfig();
+      const targetBoardId = typeof body.boardId === 'string' && body.boardId.trim() ? body.boardId.trim() : undefined;
+      const activeBoard = getActiveBoard(current, targetBoardId);
       const testUrl = typeof body.url === 'string' && body.url.trim()
         ? normalizeBoardUrl(body.url)
-        : current.url;
+        : activeBoard.url;
       const clearPasscode = body.clearPasscode === true;
       const testPasscode = clearPasscode
         ? ''
-        : (typeof body.passcode === 'string' && body.passcode.length > 0 ? body.passcode : current.passcode);
-      const testShowAis = typeof body.showAis === 'boolean' ? body.showAis : current.showAis;
+        : (typeof body.passcode === 'string' && body.passcode.length > 0 ? body.passcode : activeBoard.passcode);
+      const testShowAis = typeof body.showAis === 'boolean' ? body.showAis : activeBoard.showAis;
       const testCompactQuota = typeof body.compactQuota === 'boolean' ? body.compactQuota : current.compactQuota;
 
-      const candidate: PoolQuotaConfig = {
+      const candidate: PoolBoardConfig = {
+        id: activeBoard.id,
+        name: typeof body.name === 'string' && body.name.trim() ? body.name.trim() : activeBoard.name,
         url: testUrl,
         passcode: testPasscode,
         showAis: testShowAis,
-        compactQuota: testCompactQuota,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : activeBoard.enabled,
       };
 
       const snapRes = await fetchBoardSnapshot(candidate, { force: true, fresh: false, timeoutMs: 8_000 });
@@ -268,13 +429,17 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
         return;
       }
 
+      let savedCfg = current;
       if (body.save === true) {
-        persistConfig({
+        savedCfg = persistConfig({
+          boardId: candidate.id,
+          name: candidate.name,
           url: candidate.url,
           passcode: candidate.passcode,
           clearPasscode,
           showAis: candidate.showAis,
-          compactQuota: candidate.compactQuota,
+          enabled: candidate.enabled,
+          compactQuota: testCompactQuota,
         });
         clearBoardCache();
       }
@@ -286,13 +451,14 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
         ok: true,
         saved: body.save === true,
         summary: `连接成功：AG ${agAccounts} 号 · AIS ${aisReady}/${aisEnabled} 号就绪`,
-        config: toPublicConfig(candidate),
+        config: toPublicConfig(savedCfg, candidate.id),
       });
       return;
     }
 
     if (pathname === '/panel/history' && method === 'GET') {
       const cfg = getConfig();
+      const activeBoard = getActiveBoard(cfg, parsedUrl.searchParams.get('board'));
       const accountId = parsedUrl.searchParams.get('account') ?? '';
       if (!accountId) {
         sendJson(res, 400, { error: 'missing account parameter' });
@@ -301,7 +467,7 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       const windowKind: '5h' | '7d' = parsedUrl.searchParams.get('window') === '7d' ? '7d' : '5h';
       const range = parsedUrl.searchParams.get('range') || (windowKind === '7d' ? '7d' : '24h');
       const clientHrev = parsedUrl.searchParams.get('hrev');
-      const histRes = await fetchAntigravityHistory(cfg, {
+      const histRes = await fetchAntigravityHistory(activeBoard, {
         accountId,
         window: windowKind,
         range,

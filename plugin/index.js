@@ -8,7 +8,19 @@ const CACHE_TTL_MS = 15_000;
 const CORE_AIS_MODELS = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen"];
 const WINDOW_ORDER = ["gemini_5h", "gemini_weekly", "claude_5h", "claude_weekly"];
 
-let snapshotCache = null;
+const snapshotCache = new Map();
+
+function deriveBoardName(rawUrl) {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1") return "Local";
+    const parts = host.split(".").filter(Boolean);
+    const label = parts.length >= 2 ? parts[parts.length - 2] : (parts[0] || host);
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  } catch {
+    return "Board";
+  }
+}
 
 function parseBool(value) {
   if (typeof value === "boolean") return value;
@@ -59,6 +71,8 @@ function loadConfig(pluginOptions) {
   let url = DEFAULT_URL;
   let passcode = "";
   let showAis = true;
+  let boards = null;
+  let activeBoardId = "default";
 
   for (const item of loaded) {
     if (typeof item.data.url === "string" && item.data.url.trim()) {
@@ -69,29 +83,65 @@ function loadConfig(pluginOptions) {
     }
     const boolVal = parseBool(item.data.showAis);
     if (boolVal !== undefined) showAis = boolVal;
+    if (Array.isArray(item.data.boards) && item.data.boards.length > 0) {
+      const normalized = [];
+      for (const b of item.data.boards) {
+        if (!b || typeof b !== "object" || typeof b.url !== "string" || !b.url.trim()) continue;
+        const bUrl = normalizeUrl(b.url);
+        const bName = typeof b.name === "string" && b.name.trim() ? b.name.trim() : deriveBoardName(bUrl);
+        const bId = typeof b.id === "string" && b.id.trim() ? b.id.trim() : bName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+        normalized.push({
+          id: bId || "board",
+          name: bName,
+          url: bUrl,
+          passcode: typeof b.passcode === "string" ? b.passcode : "",
+          showAis: parseBool(b.showAis) ?? true,
+          enabled: parseBool(b.enabled) ?? true,
+        });
+      }
+      if (normalized.length > 0) boards = normalized;
+    }
+    if (typeof item.data.activeBoardId === "string" && item.data.activeBoardId.trim()) {
+      activeBoardId = item.data.activeBoardId.trim();
+    }
   }
+
+  if (!boards) {
+    boards = [{ id: "default", name: deriveBoardName(url), url, passcode, showAis, enabled: true }];
+    activeBoardId = "default";
+  }
+
+  const activeIdx = Math.max(0, boards.findIndex((b) => b.id === activeBoardId));
+  const active = { ...boards[activeIdx] };
 
   if (pluginOptions && typeof pluginOptions === "object") {
     if (typeof pluginOptions.url === "string" && pluginOptions.url.trim()) {
-      url = normalizeUrl(pluginOptions.url);
+      active.url = normalizeUrl(pluginOptions.url);
     }
     if (typeof pluginOptions.passcode === "string" && pluginOptions.passcode.length > 0) {
-      passcode = pluginOptions.passcode;
+      active.passcode = pluginOptions.passcode;
     }
     const optShowAis = parseBool(pluginOptions.showAis);
-    if (optShowAis !== undefined) showAis = optShowAis;
+    if (optShowAis !== undefined) active.showAis = optShowAis;
   }
 
   if (typeof process.env.POOL_QUOTA_URL === "string" && process.env.POOL_QUOTA_URL.trim()) {
-    url = normalizeUrl(process.env.POOL_QUOTA_URL);
+    active.url = normalizeUrl(process.env.POOL_QUOTA_URL);
   }
   if (typeof process.env.POOL_QUOTA_PASSCODE === "string" && process.env.POOL_QUOTA_PASSCODE.length > 0) {
-    passcode = process.env.POOL_QUOTA_PASSCODE;
+    active.passcode = process.env.POOL_QUOTA_PASSCODE;
   }
   const envShowAis = parseBool(process.env.POOL_QUOTA_SHOW_AIS);
-  if (envShowAis !== undefined) showAis = envShowAis;
+  if (envShowAis !== undefined) active.showAis = envShowAis;
 
-  return { url, passcode, showAis };
+  boards[activeIdx] = active;
+  return {
+    url: active.url,
+    passcode: active.passcode,
+    showAis: active.showAis,
+    activeBoardId: active.id,
+    boards,
+  };
 }
 
 function clampPct(value) {
@@ -154,7 +204,7 @@ async function fetchSnapshot(cfg, options = {}) {
   const key = `${cfg.url}|${passcodeFingerprint(cfg.passcode)}`;
   const bypassCache = Boolean(options.force || options.fresh);
   const useFresh = options.fresh ?? Boolean(options.force);
-  const cached = snapshotCache && snapshotCache.key === key ? snapshotCache : null;
+  const cached = snapshotCache.get(key) || null;
 
   if (!bypassCache && cached && now - cached.fetchedAtMs < CACHE_TTL_MS) {
     return { ok: true, data: cached.data, fetchedAtMs: cached.fetchedAtMs };
@@ -191,7 +241,7 @@ async function fetchSnapshot(cfg, options = {}) {
   }
 
   if (res.status === 401 || res.status === 403) {
-    if (snapshotCache?.key === key) snapshotCache = null;
+    snapshotCache.delete(key);
     return {
       ok: false,
       code: "unauthorized",
@@ -207,7 +257,7 @@ async function fetchSnapshot(cfg, options = {}) {
     }
     const nextEtag = res.headers.get("ETag")?.trim() || cached.etag;
     const fetchedAtMs = Date.now();
-    snapshotCache = { key, fetchedAtMs, data: cloned, etag: nextEtag };
+    snapshotCache.set(key, { key, fetchedAtMs, data: cloned, etag: nextEtag });
     return { ok: true, data: cloned, fetchedAtMs };
   }
 
@@ -224,7 +274,7 @@ async function fetchSnapshot(cfg, options = {}) {
 
   const etag = res.headers.get("ETag")?.trim() || undefined;
   const fetchedAtMs = Date.now();
-  snapshotCache = { key, fetchedAtMs, data, etag };
+  snapshotCache.set(key, { key, fetchedAtMs, data, etag });
   return { ok: true, data, fetchedAtMs };
 }
 
@@ -473,6 +523,10 @@ export default {
         input: {
           type: "object",
           properties: {
+            board: {
+              type: "string",
+              description: "Optional board ID or name to query (or \"all\" to query all enabled boards when multiple boards are configured).",
+            },
             scope: {
               type: "string",
               enum: ["all", "antigravity", "aistudio"],
@@ -492,36 +546,104 @@ export default {
         execute: async (input, toolCtx) => {
           const args = input && typeof input === "object" ? input : {};
           const cfg = loadConfig(pluginOptions);
-          const result = await fetchSnapshot(cfg, {
+          const enabledBoards = (cfg.boards || []).filter((b) => b.enabled);
+          const allBoards = enabledBoards.length > 0 ? enabledBoards : (cfg.boards || [{ id: "default", name: deriveBoardName(cfg.url), url: cfg.url, passcode: cfg.passcode, showAis: cfg.showAis, enabled: true }]);
+          const reqBoard = typeof args.board === "string" ? args.board.trim() : "";
+
+          let targetBoards = allBoards;
+          if (reqBoard && reqBoard.toLowerCase() !== "all") {
+            const matched = (cfg.boards || allBoards).find(
+              (b) => b.id.toLowerCase() === reqBoard.toLowerCase() || b.name.toLowerCase() === reqBoard.toLowerCase(),
+            );
+            targetBoards = matched ? [matched] : [allBoards[0]];
+          }
+
+          const fetchOpts = {
             force: args.refresh === true,
             fresh: args.refresh === true,
             signal: toolCtx?.signal,
             timeoutMs: args.refresh === true ? 10_000 : 8_000,
-          });
-          if (!result.ok) {
-            return {
-              content: JSON.stringify(
-                {
-                  pool_label: "Pool Status Board",
-                  summary: result.error,
-                  status_badge: "Offline",
-                  ag_5h: "",
-                  ag_weekly: "",
-                  ais_summary: "",
-                  next_reset: "",
-                  error: result.error,
-                  error_code: result.code,
-                },
-                null,
-                2,
-              ),
-            };
+          };
+
+          if (targetBoards.length === 1) {
+            const b = targetBoards[0];
+            const result = await fetchSnapshot(b, fetchOpts);
+            if (!result.ok) {
+              return {
+                content: JSON.stringify(
+                  {
+                    pool_label: b.name || "Pool Status Board",
+                    summary: result.error,
+                    status_badge: "Offline",
+                    ag_5h: "",
+                    ag_weekly: "",
+                    ais_summary: "",
+                    next_reset: "",
+                    error: result.error,
+                    error_code: result.code,
+                  },
+                  null,
+                  2,
+                ),
+              };
+            }
+            const summary = summarizeSnapshot(result.data, b, {
+              scope: typeof args.scope === "string" ? args.scope : undefined,
+              includeModels: args.include_models !== false,
+            });
+            return { content: JSON.stringify(summary, null, 2) };
           }
-          const summary = summarizeSnapshot(result.data, cfg, {
-            scope: typeof args.scope === "string" ? args.scope : undefined,
-            includeModels: args.include_models !== false,
-          });
-          return { content: JSON.stringify(summary, null, 2) };
+
+          const results = await Promise.all(
+            targetBoards.map(async (b) => ({ board: b, res: await fetchSnapshot(b, fetchOpts) })),
+          );
+          const badgeRank = { Offline: 4, Critical: 3, Degraded: 2, Warning: 1, Healthy: 0 };
+          let worstBadge = "Healthy";
+          const perBoard = [];
+          const summaryBits = [];
+          const ag5hBits = [];
+          const agWkBits = [];
+          const aisBits = [];
+          const resetBits = [];
+
+          for (const { board, res } of results) {
+            if (!res.ok) {
+              if (badgeRank.Degraded > badgeRank[worstBadge]) worstBadge = "Degraded";
+              perBoard.push({ id: board.id, name: board.name, status_badge: "Offline", error: res.error, error_code: res.code });
+              summaryBits.push(`${board.name}: 离线`);
+              continue;
+            }
+            const s = summarizeSnapshot(res.data, board, {
+              scope: typeof args.scope === "string" ? args.scope : undefined,
+              includeModels: args.include_models !== false,
+            });
+            if ((badgeRank[s.status_badge] ?? 0) > badgeRank[worstBadge]) worstBadge = s.status_badge;
+            perBoard.push({ id: board.id, name: board.name, ...s });
+            summaryBits.push(`[${board.name}] ${s.summary}`);
+            if (s.ag_5h) ag5hBits.push(`[${board.name}] ${s.ag_5h}`);
+            if (s.ag_weekly) agWkBits.push(`[${board.name}] ${s.ag_weekly}`);
+            if (s.ais_summary) aisBits.push(`[${board.name}] ${s.ais_summary}`);
+            if (s.next_reset) resetBits.push(`[${board.name}] ${s.next_reset}`);
+          }
+
+          if (results.every((r) => !r.res.ok)) worstBadge = "Offline";
+
+          return {
+            content: JSON.stringify(
+              {
+                pool_label: `多号池看板 (${targetBoards.map((b) => b.name).join(" + ")})`,
+                summary: summaryBits.join(" | "),
+                status_badge: worstBadge,
+                ag_5h: ag5hBits.join(" | "),
+                ag_weekly: agWkBits.join(" | "),
+                ais_summary: aisBits.join(" | "),
+                next_reset: resetBits.join(" | "),
+                boards: perBoard,
+              },
+              null,
+              2,
+            ),
+          };
         },
       });
     });
@@ -530,12 +652,21 @@ export default {
     if (ctx.session && typeof ctx.session.hook === "function") {
       await ctx.session.hook("context", async (event) => {
         const cfg = loadConfig(pluginOptions);
-        const result = await fetchSnapshot(cfg, { force: false, timeoutMs: 1500 });
-        if (!result.ok) return;
-        const alertText = buildCriticalAlert(result.data, cfg);
-        if (!alertText) return;
-        if (Array.isArray(event.system)) {
-          event.system.push({ type: "text", text: alertText });
+        const boards = (cfg.boards || []).filter((b) => b.enabled);
+        const list = boards.length > 0 ? boards : [{ id: "default", name: deriveBoardName(cfg.url), url: cfg.url, passcode: cfg.passcode, showAis: cfg.showAis }];
+        const alerts = [];
+        await Promise.all(
+          list.map(async (b) => {
+            const result = await fetchSnapshot(b, { force: false, timeoutMs: 1500 });
+            if (!result.ok) return;
+            const alertText = buildCriticalAlert(result.data, b);
+            if (alertText) {
+              alerts.push(list.length > 1 ? `[${b.name}] ${alertText}` : alertText);
+            }
+          }),
+        );
+        if (alerts.length > 0 && Array.isArray(event.system)) {
+          event.system.push({ type: "text", text: alerts.join(" ") });
         }
       });
     }

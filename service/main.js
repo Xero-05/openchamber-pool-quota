@@ -203,11 +203,47 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var DEFAULT_BOARD_URL = "http://127.0.0.1:18380";
+var DEFAULT_BOARD_ID = "default";
+var deriveBoardNameFromUrl = (rawUrl) => {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1")
+      return "Local";
+    const parts = host.split(".").filter(Boolean);
+    const meaningful = parts.length >= 2 ? parts[parts.length - 2] : parts[0] ?? host;
+    return meaningful.charAt(0).toUpperCase() + meaningful.slice(1);
+  } catch {
+    return "Board";
+  }
+};
+var slugifyBoardId = (raw, existingIds) => {
+  const base = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 28) || "board";
+  if (!existingIds.has(base))
+    return base;
+  for (let i = 2;i < 100; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!existingIds.has(candidate))
+      return candidate;
+  }
+  return `${base}-${Date.now().toString(36)}`;
+};
 var DEFAULT_CONFIG = {
   url: DEFAULT_BOARD_URL,
   passcode: "",
   showAis: true,
-  compactQuota: true
+  compactQuota: true,
+  activeBoardId: DEFAULT_BOARD_ID,
+  boards: [
+    {
+      id: DEFAULT_BOARD_ID,
+      name: "Local",
+      url: DEFAULT_BOARD_URL,
+      passcode: "",
+      showAis: true,
+      enabled: true
+    }
+  ]
 };
 var normalizeBoardUrl = (raw) => {
   const trimmed = raw.trim();
@@ -233,7 +269,8 @@ var readJsonFileSafe = (filePath) => {
     const stat = fs.statSync(filePath);
     if (!stat.isFile())
       return null;
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
       return null;
     return { data: parsed, mtimeMs: stat.mtimeMs };
@@ -252,6 +289,80 @@ var parseBool = (value) => {
       return false;
   }
   return;
+};
+var normalizeRawBoards = (rawBoards) => {
+  if (!Array.isArray(rawBoards))
+    return null;
+  const seenIds = new Set;
+  const out = [];
+  for (const item of rawBoards) {
+    if (!item || typeof item !== "object" || Array.isArray(item))
+      continue;
+    const rec = item;
+    if (typeof rec.url !== "string" || !rec.url.trim())
+      continue;
+    let url;
+    try {
+      url = normalizeBoardUrl(rec.url);
+    } catch {
+      continue;
+    }
+    const rawName = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim().slice(0, 32) : deriveBoardNameFromUrl(url);
+    const rawId = typeof rec.id === "string" && rec.id.trim() ? slugifyBoardId(rec.id, seenIds) : slugifyBoardId(rawName, seenIds);
+    seenIds.add(rawId);
+    const passcode = typeof rec.passcode === "string" ? rec.passcode : "";
+    const showAis = parseBool(rec.showAis) ?? true;
+    const enabled = parseBool(rec.enabled) ?? true;
+    out.push({ id: rawId, name: rawName, url, passcode, showAis, enabled });
+  }
+  return out.length > 0 ? out : null;
+};
+var resolveBoards = (cfg) => {
+  if (Array.isArray(cfg.boards) && cfg.boards.length > 0) {
+    return cfg.boards;
+  }
+  return [
+    {
+      id: cfg.activeBoardId?.trim() || DEFAULT_BOARD_ID,
+      name: deriveBoardNameFromUrl(cfg.url),
+      url: cfg.url,
+      passcode: cfg.passcode,
+      showAis: cfg.showAis,
+      enabled: true
+    }
+  ];
+};
+var getActiveBoard = (cfg, requestedBoardId) => {
+  const boards = resolveBoards(cfg);
+  const reqId = requestedBoardId?.trim();
+  if (reqId) {
+    const byId = boards.find((b) => b.id === reqId || b.name.toLowerCase() === reqId.toLowerCase());
+    if (byId)
+      return byId;
+  }
+  const activeId = cfg.activeBoardId?.trim();
+  if (activeId) {
+    const active = boards.find((b) => b.id === activeId);
+    if (active)
+      return active;
+  }
+  return boards[0];
+};
+var getEnabledBoards = (cfg) => {
+  const boards = resolveBoards(cfg);
+  const enabled = boards.filter((b) => b.enabled);
+  return enabled.length > 0 ? enabled : [getActiveBoard(cfg)];
+};
+var syncLegacyFields = (boards, activeBoardId, compactQuota) => {
+  const active = boards.find((b) => b.id === activeBoardId) ?? boards[0];
+  return {
+    url: active.url,
+    passcode: active.passcode,
+    showAis: active.showAis,
+    compactQuota,
+    activeBoardId: active.id,
+    boards
+  };
 };
 var loadConfig = (env = process.env) => {
   const sharedPath = sharedConfigPath();
@@ -274,6 +385,8 @@ var loadConfig = (env = process.env) => {
   let passcode = DEFAULT_CONFIG.passcode;
   let showAis = DEFAULT_CONFIG.showAis;
   let compactQuota = DEFAULT_CONFIG.compactQuota;
+  let boards = null;
+  let activeBoardId = DEFAULT_BOARD_ID;
   for (const item of ordered) {
     if (typeof item.url === "string" && item.url.trim()) {
       try {
@@ -291,50 +404,59 @@ var loadConfig = (env = process.env) => {
     if (compactVal !== undefined) {
       compactQuota = compactVal;
     }
+    const parsedBoards = normalizeRawBoards(item.boards);
+    if (parsedBoards) {
+      boards = parsedBoards;
+    }
+    if (typeof item.activeBoardId === "string" && item.activeBoardId.trim()) {
+      activeBoardId = item.activeBoardId.trim();
+    }
   }
+  if (!boards) {
+    boards = [
+      {
+        id: DEFAULT_BOARD_ID,
+        name: deriveBoardNameFromUrl(url),
+        url,
+        passcode,
+        showAis,
+        enabled: true
+      }
+    ];
+    activeBoardId = DEFAULT_BOARD_ID;
+  }
+  const activeIdx = Math.max(0, boards.findIndex((b) => b.id === activeBoardId));
+  const active = { ...boards[activeIdx] };
   if (typeof env.POOL_QUOTA_URL === "string" && env.POOL_QUOTA_URL.trim()) {
     try {
-      url = normalizeBoardUrl(env.POOL_QUOTA_URL);
+      active.url = normalizeBoardUrl(env.POOL_QUOTA_URL);
     } catch {}
   }
   if (typeof env.POOL_QUOTA_PASSCODE === "string" && env.POOL_QUOTA_PASSCODE.length > 0) {
-    passcode = env.POOL_QUOTA_PASSCODE;
+    active.passcode = env.POOL_QUOTA_PASSCODE;
   }
   const envShowAis = parseBool(env.POOL_QUOTA_SHOW_AIS);
   if (envShowAis !== undefined) {
-    showAis = envShowAis;
+    active.showAis = envShowAis;
   }
   const envCompact = parseBool(env.POOL_QUOTA_COMPACT);
   if (envCompact !== undefined) {
     compactQuota = envCompact;
   }
-  return { url, passcode, showAis, compactQuota };
+  boards = boards.map((b, idx) => idx === activeIdx ? active : b);
+  return syncLegacyFields(boards, active.id, compactQuota);
 };
 var writeFileSecure = (filePath, content) => {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 384 });
-  fs.chmodSync(tmpPath, 384);
+  try {
+    fs.chmodSync(tmpPath, 384);
+  } catch {}
   fs.renameSync(tmpPath, filePath);
 };
-var saveConfig = (patch, env = process.env) => {
-  const current = loadConfig(env);
-  const nextUrl = patch.url !== undefined ? normalizeBoardUrl(patch.url) : current.url;
-  let nextPasscode = current.passcode;
-  if (patch.clearPasscode === true) {
-    nextPasscode = "";
-  } else if (typeof patch.passcode === "string" && patch.passcode.length > 0) {
-    nextPasscode = patch.passcode;
-  }
-  const nextShowAis = typeof patch.showAis === "boolean" ? patch.showAis : current.showAis;
-  const nextCompactQuota = typeof patch.compactQuota === "boolean" ? patch.compactQuota : current.compactQuota;
-  const next = {
-    url: nextUrl,
-    passcode: nextPasscode,
-    showAis: nextShowAis,
-    compactQuota: nextCompactQuota
-  };
+var persistFullConfig = (next, env = process.env) => {
   const payload = `${JSON.stringify(next, null, 2)}
 `;
   const targets = new Set([sharedConfigPath()]);
@@ -356,12 +478,120 @@ var saveConfig = (patch, env = process.env) => {
   }
   return next;
 };
-var toPublicConfig = (cfg) => ({
-  url: cfg.url,
-  hasPasscode: cfg.passcode.length > 0,
-  showAis: cfg.showAis,
-  compactQuota: cfg.compactQuota
+var saveConfig = (patch, env = process.env) => {
+  const current = loadConfig(env);
+  const boards = resolveBoards(current).map((b) => ({ ...b }));
+  const targetId = patch.boardId?.trim() || patch.activeBoardId?.trim() || getActiveBoard(current).id;
+  const idx = Math.max(0, boards.findIndex((b) => b.id === targetId));
+  const target = { ...boards[idx] };
+  if (patch.name !== undefined && patch.name.trim()) {
+    target.name = patch.name.trim().slice(0, 32);
+  }
+  if (patch.url !== undefined) {
+    target.url = normalizeBoardUrl(patch.url);
+  }
+  if (patch.clearPasscode === true) {
+    target.passcode = "";
+  } else if (typeof patch.passcode === "string" && patch.passcode.length > 0) {
+    target.passcode = patch.passcode;
+  }
+  if (typeof patch.showAis === "boolean") {
+    target.showAis = patch.showAis;
+  }
+  if (typeof patch.enabled === "boolean") {
+    target.enabled = patch.enabled;
+  }
+  boards[idx] = target;
+  const nextActiveId = patch.activeBoardId?.trim() && boards.some((b) => b.id === patch.activeBoardId?.trim()) ? patch.activeBoardId.trim() : getActiveBoard(current).id;
+  const nextCompact = typeof patch.compactQuota === "boolean" ? patch.compactQuota : current.compactQuota;
+  return persistFullConfig(syncLegacyFields(boards, nextActiveId, nextCompact), env);
+};
+var upsertBoard = (input, env = process.env) => {
+  const current = loadConfig(env);
+  const boards = resolveBoards(current).map((b) => ({ ...b }));
+  const normalizedUrl = normalizeBoardUrl(input.url);
+  const existingIdx = input.id?.trim() ? boards.findIndex((b) => b.id === input.id.trim()) : -1;
+  let savedBoard;
+  if (existingIdx >= 0) {
+    const prev = boards[existingIdx];
+    let nextPasscode = prev.passcode;
+    if (input.clearPasscode === true) {
+      nextPasscode = "";
+    } else if (typeof input.passcode === "string" && input.passcode.length > 0) {
+      nextPasscode = input.passcode;
+    }
+    savedBoard = {
+      id: prev.id,
+      name: input.name?.trim() ? input.name.trim().slice(0, 32) : prev.name,
+      url: normalizedUrl,
+      passcode: nextPasscode,
+      showAis: typeof input.showAis === "boolean" ? input.showAis : prev.showAis,
+      enabled: typeof input.enabled === "boolean" ? input.enabled : prev.enabled
+    };
+    boards[existingIdx] = savedBoard;
+  } else {
+    const name = input.name?.trim() ? input.name.trim().slice(0, 32) : deriveBoardNameFromUrl(normalizedUrl);
+    const seenIds = new Set(boards.map((b) => b.id));
+    const id = slugifyBoardId(input.id?.trim() || name, seenIds);
+    savedBoard = {
+      id,
+      name,
+      url: normalizedUrl,
+      passcode: input.clearPasscode === true ? "" : typeof input.passcode === "string" ? input.passcode : "",
+      showAis: typeof input.showAis === "boolean" ? input.showAis : true,
+      enabled: typeof input.enabled === "boolean" ? input.enabled : true
+    };
+    boards.push(savedBoard);
+  }
+  const nextActiveId = input.setActive !== false ? savedBoard.id : getActiveBoard(current).id;
+  const next = persistFullConfig(syncLegacyFields(boards, nextActiveId, current.compactQuota), env);
+  return { config: next, board: savedBoard };
+};
+var deleteBoard = (boardId, env = process.env) => {
+  const current = loadConfig(env);
+  const boards = resolveBoards(current).map((b) => ({ ...b }));
+  if (boards.length <= 1) {
+    throw new Error("至少需要保留一个看板配置");
+  }
+  const filtered = boards.filter((b) => b.id !== boardId.trim());
+  if (filtered.length === boards.length) {
+    throw new Error(`未找到看板：${boardId}`);
+  }
+  if (!filtered.some((b) => b.enabled)) {
+    filtered[0] = { ...filtered[0], enabled: true };
+  }
+  const nextActiveId = filtered.some((b) => b.id === current.activeBoardId) ? current.activeBoardId ?? filtered[0].id : filtered[0].id;
+  return persistFullConfig(syncLegacyFields(filtered, nextActiveId, current.compactQuota), env);
+};
+var setActiveBoard = (boardId, env = process.env) => {
+  const current = loadConfig(env);
+  const boards = resolveBoards(current).map((b) => ({ ...b }));
+  const found = boards.find((b) => b.id === boardId.trim());
+  if (!found) {
+    throw new Error(`未找到看板：${boardId}`);
+  }
+  return persistFullConfig(syncLegacyFields(boards, found.id, current.compactQuota), env);
+};
+var toPublicBoard = (b) => ({
+  id: b.id,
+  name: b.name,
+  url: b.url,
+  hasPasscode: b.passcode.length > 0,
+  showAis: b.showAis,
+  enabled: b.enabled
 });
+var toPublicConfig = (cfg, selectedBoardId) => {
+  const boards = resolveBoards(cfg);
+  const active = getActiveBoard(cfg, selectedBoardId);
+  return {
+    url: active.url,
+    hasPasscode: active.passcode.length > 0,
+    showAis: active.showAis,
+    compactQuota: cfg.compactQuota,
+    activeBoardId: active.id,
+    boards: boards.map(toPublicBoard)
+  };
+};
 
 // src/service/client.ts
 import crypto from "node:crypto";
@@ -369,11 +599,21 @@ var SNAPSHOT_TTL_MS = 8000;
 var HISTORY_TTL_MS = 20000;
 var REQUEST_TIMEOUT_MS = 1e4;
 var FRESH_REQUEST_TIMEOUT_MS = 12000;
-var snapshotCache = null;
+var snapshotCache = new Map;
 var historyCache = new Map;
-var clearBoardCache = () => {
-  snapshotCache = null;
-  historyCache.clear();
+var clearBoardCache = (board) => {
+  if (!board) {
+    snapshotCache.clear();
+    historyCache.clear();
+    return;
+  }
+  const prefix = cacheKeyOf(board);
+  snapshotCache.delete(prefix);
+  for (const k of historyCache.keys()) {
+    if (k.startsWith(`${prefix}|`)) {
+      historyCache.delete(k);
+    }
+  }
 };
 var passcodeFingerprint = (passcode) => passcode.length > 0 ? crypto.createHash("sha256").update(passcode).digest("hex").slice(0, 8) : "open";
 var cacheKeyOf = (cfg) => `${cfg.url}|${passcodeFingerprint(cfg.passcode)}`;
@@ -401,7 +641,7 @@ var fetchBoardSnapshot = async (cfg, options = {}) => {
   const key = cacheKeyOf(cfg);
   const bypassCache = Boolean(options.force || options.fresh);
   const useFresh = options.fresh ?? Boolean(options.force);
-  const cached = snapshotCache && snapshotCache.key === key ? snapshotCache : null;
+  const cached = snapshotCache.get(key) ?? null;
   if (!bypassCache && cached && now - cached.fetchedAtMs < SNAPSHOT_TTL_MS) {
     return { ok: true, data: cached.data, fetchedAtMs: cached.fetchedAtMs };
   }
@@ -423,9 +663,7 @@ var fetchBoardSnapshot = async (cfg, options = {}) => {
     };
   }
   if (response.status === 401 || response.status === 403) {
-    if (snapshotCache?.key === key) {
-      snapshotCache = null;
-    }
+    snapshotCache.delete(key);
     return {
       ok: false,
       code: "unauthorized",
@@ -441,9 +679,9 @@ var fetchBoardSnapshot = async (cfg, options = {}) => {
       cloned.generated_at_ms = headerGenMs;
     }
     const nextEtag = response.headers.get("ETag")?.trim() || cached.etag;
-    const fetchedAtMs2 = Date.now();
-    snapshotCache = { key, fetchedAtMs: fetchedAtMs2, data: cloned, etag: nextEtag };
-    return { ok: true, data: cloned, fetchedAtMs: fetchedAtMs2 };
+    const fetchedAtMs = Date.now();
+    snapshotCache.set(key, { key, fetchedAtMs, data: cloned, etag: nextEtag });
+    return { ok: true, data: cloned, fetchedAtMs };
   }
   if (!response.ok) {
     return {
@@ -476,7 +714,7 @@ var fetchBoardSnapshot = async (cfg, options = {}) => {
   const data = parsed;
   const fetchedAtMs = Date.now();
   const etag = response.headers.get("ETag")?.trim() || undefined;
-  snapshotCache = { key, fetchedAtMs, data, etag };
+  snapshotCache.set(key, { key, fetchedAtMs, data, etag });
   return { ok: true, data, fetchedAtMs };
 };
 var fetchAntigravityHistory = async (cfg, params) => {
@@ -1158,6 +1396,146 @@ var buildQuotaUsageData = (snapshot, cfg) => {
     }
   };
 };
+var buildMultiBoardQuotaUsageData = (entries, cfg) => {
+  if (entries.length === 0) {
+    return buildQuotaErrorData("尚未配置任何可用看板");
+  }
+  if (entries.length === 1) {
+    const only = entries[0];
+    if (!only.result.ok) {
+      return buildQuotaErrorData(`[${only.board.name}] ${only.result.message}`);
+    }
+    return buildQuotaUsageData(only.result.data, {
+      url: only.board.url,
+      passcode: only.board.passcode,
+      showAis: only.board.showAis,
+      compactQuota: cfg.compactQuota
+    });
+  }
+  const allFailed = entries.every((e) => !e.result.ok);
+  if (allFailed) {
+    const msg = entries.map((e) => !e.result.ok ? `${e.board.name}: ${e.result.message}` : "").filter(Boolean).join("；");
+    return buildQuotaErrorData(msg || "所有看板均无法连接");
+  }
+  const windows = {};
+  const models = {};
+  const compact = cfg.compactQuota;
+  const pushWindow = (name, win) => {
+    if (Object.keys(windows).length >= QUOTA_PROVIDER_WINDOWS_MAX)
+      return;
+    windows[safeKey(name)] = win;
+  };
+  const aisBoardsOnline = entries.filter((e) => e.board.showAis && e.result.ok && e.result.data.aistudio?.online).length;
+  const perBoardMaxWins = Math.max(2, Math.floor(QUOTA_PROVIDER_WINDOWS_MAX / entries.length));
+  for (const entry of entries) {
+    const { board, result } = entry;
+    const prefix = `${board.name} · `;
+    if (!result.ok) {
+      pushWindow(`${board.name}`, {
+        usedPercent: null,
+        valueLabel: safeLabel(result.code === "unauthorized" ? "口令无效" : "离线")
+      });
+      continue;
+    }
+    const snap = result.data;
+    const ag = snap.antigravity;
+    const ais = snap.aistudio;
+    let addedForBoard = 0;
+    if (ag?.online && Array.isArray(ag.accounts) && ag.accounts.length > 0) {
+      const agBudget = Math.max(1, perBoardMaxWins - (board.showAis && ais?.online ? 1 : 0));
+      if (ag.accounts.length === 1) {
+        const only = ag.accounts[0];
+        for (const win of sortAgWindows(only.windows ?? [])) {
+          if (addedForBoard >= agBudget)
+            break;
+          pushWindow(`${prefix}${win.label || win.key}`, toAgQuotaWindow(win, compact));
+          addedForBoard += 1;
+        }
+      } else {
+        for (const avg of ag.summary?.window_averages ?? []) {
+          if (addedForBoard >= agBudget)
+            break;
+          const remaining = clampPercent(avg.avg_remaining_percent);
+          const used = round1(clampPercent(100 - remaining));
+          let earliestReset = null;
+          let durationSeconds = null;
+          for (const acct of ag.accounts) {
+            const match = acct.windows?.find((w) => w.key === avg.key);
+            if (!match)
+              continue;
+            if (durationSeconds === null && match.duration_seconds > 0) {
+              durationSeconds = Math.round(match.duration_seconds);
+            }
+            if (match.reset_at_ms > 0 && (earliestReset === null || match.reset_at_ms < earliestReset)) {
+              earliestReset = Math.round(match.reset_at_ms);
+            }
+          }
+          const winObj = {
+            usedPercent: used,
+            valueLabel: safeLabel(compact ? `${formatPercent(remaining)} · ${avg.account_count}号` : `均剩 ${formatPercent(remaining)} (${avg.account_count}号)`)
+          };
+          if (durationSeconds !== null)
+            winObj.windowSeconds = durationSeconds;
+          if (earliestReset !== null)
+            winObj.resetAt = earliestReset;
+          pushWindow(`${prefix}${avg.label || avg.key}`, winObj);
+          addedForBoard += 1;
+        }
+      }
+    } else if (ag && !ag.online) {
+      pushWindow(`${prefix}Antigravity`, {
+        usedPercent: null,
+        valueLabel: safeLabel(ag.status_message || "离线")
+      });
+      addedForBoard += 1;
+    }
+    if (board.showAis && ais?.online) {
+      const aisModels = Array.isArray(ais.models) ? ais.models : [];
+      const activeModels = aisModels.filter((m) => m.eligible_accounts > 0);
+      const minPct = activeModels.length > 0 ? Math.min(...activeModels.map((m) => clampPercent(m.effective_percent))) : 100;
+      const zeroCount = activeModels.filter((m) => m.available_accounts === 0).length;
+      const ready = ais.account_counts?.ready ?? 0;
+      const enabled = ais.account_counts?.enabled ?? 0;
+      const summaryLabel = compact ? zeroCount > 0 ? `${ready}/${enabled}号 · ${zeroCount}耗尽` : `${ready}/${enabled}号 · ${formatPercent(minPct)}` : `${ready}/${enabled}号就绪 · 最低 ${formatPercent(minPct)}`;
+      const aisSummaryWin = {
+        usedPercent: round1(clampPercent(100 - minPct)),
+        windowSeconds: 86400,
+        valueLabel: safeLabel(summaryLabel)
+      };
+      if (Number.isFinite(ais.next_reset_ms) && ais.next_reset_ms > 0) {
+        aisSummaryWin.resetAt = Math.round(ais.next_reset_ms);
+      }
+      pushWindow(`${prefix}${compact ? "AIS" : "AIStudio 号池"}`, aisSummaryWin);
+      for (const model of aisModels) {
+        if (Object.keys(models).length >= QUOTA_PROVIDER_MODELS_MAX)
+          break;
+        const rem = clampPercent(model.effective_percent);
+        const rawModelLabel = compact ? formatAisModelCompactValueLabel(model) : formatAisModelValueLabel(model);
+        const modelWin = {
+          usedPercent: round1(clampPercent(100 - rem)),
+          windowSeconds: 86400,
+          ...rawModelLabel ? { valueLabel: safeLabel(rawModelLabel) } : {}
+        };
+        if (Number.isFinite(ais.next_reset_ms) && ais.next_reset_ms > 0) {
+          modelWin.resetAt = Math.round(ais.next_reset_ms);
+        }
+        const key = aisBoardsOnline > 1 ? safeKey(`${board.name}/${model.id || model.label}`) : safeKey(model.id || model.label);
+        models[key] = { windows: { daily: modelWin } };
+      }
+    }
+  }
+  const onlineNames = entries.filter((e) => e.result.ok).map((e) => e.board.name);
+  const planLabel = safeLabel(`${onlineNames.length}/${entries.length}看板 · ${entries.map((e) => e.board.name).join(" + ")}`);
+  return {
+    ok: true,
+    configured: true,
+    planLabel,
+    usage: {
+      windows,
+      ...Object.keys(models).length > 0 ? { models } : {}
+    }
+  };
+};
 
 // src/service/status-view.ts
 var WINDOW_ORDER2 = ["gemini_5h", "gemini_weekly", "claude_5h", "claude_weekly"];
@@ -1398,6 +1776,134 @@ var buildStatusView = (snapshot, history, cfg) => {
     ]
   };
 };
+var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
+  if (entries.length <= 1) {
+    const only = entries[0];
+    if (!only || !only.result.ok) {
+      return buildStatusErrorView({ url: activeBoard.url, passcode: activeBoard.passcode, showAis: activeBoard.showAis, compactQuota: cfg.compactQuota }, only && !only.result.ok ? only.result.message : "尚未配置看板", only && !only.result.ok ? only.result.code : "unreachable");
+    }
+    return buildStatusView(only.result.data, activeHistory, {
+      url: activeBoard.url,
+      passcode: activeBoard.passcode,
+      showAis: activeBoard.showAis,
+      compactQuota: cfg.compactQuota
+    });
+  }
+  const rows = [];
+  const alerts = [];
+  const pushRow = (row) => {
+    if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX)
+      rows.push(row);
+  };
+  const onlineCount = entries.filter((e) => e.result.ok).length;
+  pushRow({
+    kind: "line",
+    id: "pool-multi-header",
+    label: `多看板 (${onlineCount}/${entries.length})`,
+    dot: onlineCount === entries.length ? "success" : onlineCount > 0 ? "warning" : "error",
+    value: `当前：${activeBoard.name}${activeBoard.showAis ? " · AIS开" : ""}`,
+    actions: [
+      {
+        kind: "switch",
+        id: "toggle-ais",
+        label: `${activeBoard.name} 显示 AIS`,
+        checked: activeBoard.showAis
+      }
+    ]
+  });
+  for (const { board, result } of entries) {
+    const bId = toKebabId(board.id, "board");
+    if (!result.ok) {
+      pushRow({
+        kind: "line",
+        id: `board-${bId}-err`,
+        label: truncate(board.name, 40),
+        dot: "error",
+        value: result.code === "unauthorized" ? "口令无效" : "离线",
+        valueTone: "error"
+      });
+      alerts.push(`${board.name} 不可达`);
+      continue;
+    }
+    const ag = result.data.antigravity;
+    const primary = ag?.accounts?.[0];
+    const wins = primary?.windows ?? [];
+    const sorted = [...wins].sort((a, b) => {
+      const ia = WINDOW_ORDER2.indexOf(a.key);
+      const ib = WINDOW_ORDER2.indexOf(b.key);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    const isActive = board.id === activeBoard.id;
+    const maxWins = isActive ? Math.min(4, sorted.length) : Math.min(2, sorted.length);
+    for (const win of sorted.slice(0, maxWins)) {
+      const rem = clampPercent(win.remaining_percent);
+      const tone = toneForRemaining(rem);
+      const resetPart = win.reset_at_ms > 0 ? ` · ${formatCountdown(win.reset_at_ms)}` : "";
+      const shortWin = win.key === "gemini_5h" ? "G5h" : win.key === "gemini_weekly" ? "G7d" : win.key === "claude_5h" ? "C5h" : win.key === "claude_weekly" ? "C7d" : win.label || win.key;
+      pushRow({
+        kind: "line",
+        id: `b-${bId}-${toKebabId(win.key, "w")}`,
+        label: truncate(`${board.name} ${shortWin}`, 40),
+        content: { kind: "bar", value: rem, tone },
+        value: truncate(`${formatPercent(rem)}${resetPart}`, 80),
+        valueTone: tone === "success" ? "default" : tone
+      });
+      if (rem < 20)
+        alerts.push(`${board.name} ${shortWin} 仅剩 ${formatPercent(rem)}`);
+    }
+  }
+  const geminiSeries = activeHistory?.series?.find((s) => s.key === "gemini_5h" && s.points.length >= 2) ?? activeHistory?.series?.find((s) => s.points.length >= 2);
+  if (geminiSeries) {
+    const vals = geminiSeries.points.map((pt) => clampPercent(pt[1])).slice(-GUEST_STATUS_VIEW_CHART_POINTS_MAX);
+    const step = activeHistory?.sample_step_sec && activeHistory.sample_step_sec > 0 && activeHistory.sample_step_sec <= 3600 ? activeHistory.sample_step_sec : 900;
+    const latest = vals[vals.length - 1] ?? 0;
+    pushRow({
+      kind: "line",
+      id: "ag-trend-24h",
+      label: truncate(`${activeBoard.name} 趋势`, 40),
+      content: {
+        kind: "chart",
+        values: vals,
+        max: 100,
+        tone: toneForRemaining(latest) === "success" ? "accent" : toneForRemaining(latest),
+        unit: "percent",
+        step
+      },
+      value: `${geminiSeries.label} ${formatPercent(latest)}`
+    });
+  }
+  if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX - (alerts.length > 0 ? 1 : 0)) {
+    pushRow({
+      kind: "line",
+      id: "board-links",
+      label: "打开看板",
+      content: {
+        kind: "chips",
+        chips: entries.slice(0, 4).map(({ board }) => ({
+          id: `open-${toKebabId(board.id, "b")}`,
+          label: truncate(board.name, 20),
+          tone: board.id === activeBoard.id ? "accent" : "info",
+          url: board.url
+        }))
+      }
+    });
+  }
+  if (alerts.length > 0) {
+    pushRow({
+      kind: "note",
+      id: "quota-alert",
+      text: truncate(`预警：${alerts.join("；")}`, GUEST_STATUS_VIEW_NOTE_MAX),
+      tone: "warning"
+    });
+  }
+  return {
+    rows,
+    controls: [
+      { kind: "button", id: "cycle-board", label: "切换看板" },
+      { kind: "button", id: "refresh", label: "刷新" }
+    ]
+  };
+};
 
 // src/service/handler.ts
 var MAX_BODY_BYTES = 64 * 1024;
@@ -1433,10 +1939,12 @@ var parseJsonObject = (raw) => {
   return parsed;
 };
 var buildPanelState = async (cfg, options = {}) => {
-  const snapRes = await fetchBoardSnapshot(cfg, { force: options.force, fresh: options.fresh });
+  const activeBoard = getActiveBoard(cfg, options.boardId);
+  const publicConfig = toPublicConfig(cfg, activeBoard.id);
+  const snapRes = await fetchBoardSnapshot(activeBoard, { force: options.force, fresh: options.fresh });
   if (!snapRes.ok) {
     return {
-      config: toPublicConfig(cfg),
+      config: publicConfig,
       snapshot: null,
       history: null,
       error: snapRes.message,
@@ -1447,7 +1955,7 @@ var buildPanelState = async (cfg, options = {}) => {
   let history = null;
   const firstAccountId = snapRes.data.antigravity?.accounts?.[0]?.id;
   if (firstAccountId) {
-    const histRes = await fetchAntigravityHistory(cfg, {
+    const histRes = await fetchAntigravityHistory(activeBoard, {
       accountId: firstAccountId,
       window: options.historyWindow ?? "5h",
       range: options.historyRange ?? (options.historyWindow === "7d" ? "7d" : "24h"),
@@ -1458,7 +1966,7 @@ var buildPanelState = async (cfg, options = {}) => {
     }
   }
   return negotiatePanelState({
-    publicConfig: toPublicConfig(cfg),
+    publicConfig,
     snapshot: snapRes.data,
     history,
     fetchedAtMs: snapRes.fetchedAtMs,
@@ -1470,6 +1978,9 @@ var createServiceHandler = (options) => {
   const { serviceToken } = options;
   const getConfig = options.loadConfigFn ?? (() => loadConfig());
   const persistConfig = options.saveConfigFn ?? saveConfig;
+  const persistUpsertBoard = options.upsertBoardFn ?? upsertBoard;
+  const persistDeleteBoard = options.deleteBoardFn ?? deleteBoard;
+  const persistSetActiveBoard = options.setActiveBoardFn ?? setActiveBoard;
   const handleRequest = async (req, res) => {
     if (req.headers.authorization !== `Bearer ${serviceToken}`) {
       sendJson(res, 401, { error: "unauthorized" });
@@ -1490,30 +2001,41 @@ var createServiceHandler = (options) => {
         return;
       }
       const cfg = getConfig();
-      const snapRes = await fetchBoardSnapshot(cfg);
-      const result = snapRes.ok ? { ok: true, data: buildQuotaUsageData(snapRes.data, cfg) } : { ok: true, data: buildQuotaErrorData(snapRes.message) };
+      const boards = getEnabledBoards(cfg);
+      const entries = await Promise.all(boards.map(async (board) => ({
+        board,
+        result: await fetchBoardSnapshot(board)
+      })));
+      const result = {
+        ok: true,
+        data: buildMultiBoardQuotaUsageData(entries, cfg)
+      };
       sendJson(res, 200, result);
       return;
     }
     if (pathname === "/status" && method === "GET") {
       const cfg = getConfig();
-      const snapRes = await fetchBoardSnapshot(cfg);
-      if (!snapRes.ok) {
-        sendJson(res, 200, buildStatusErrorView(cfg, snapRes.message, snapRes.code));
-        return;
+      const boards = getEnabledBoards(cfg);
+      const activeBoard = getActiveBoard(cfg);
+      const entries = await Promise.all(boards.map(async (board) => ({
+        board,
+        result: await fetchBoardSnapshot(board)
+      })));
+      let activeHistory = null;
+      const activeEntry = entries.find((e) => e.board.id === activeBoard.id) ?? entries[0];
+      if (activeEntry?.result.ok) {
+        const firstAccountId = activeEntry.result.data.antigravity?.accounts?.[0]?.id;
+        if (firstAccountId) {
+          const histRes = await fetchAntigravityHistory(activeEntry.board, {
+            accountId: firstAccountId,
+            window: "5h",
+            range: "24h"
+          });
+          if (histRes.ok)
+            activeHistory = histRes.data;
+        }
       }
-      let history = null;
-      const firstAccountId = snapRes.data.antigravity?.accounts?.[0]?.id;
-      if (firstAccountId) {
-        const histRes = await fetchAntigravityHistory(cfg, {
-          accountId: firstAccountId,
-          window: "5h",
-          range: "24h"
-        });
-        if (histRes.ok)
-          history = histRes.data;
-      }
-      sendJson(res, 200, buildStatusView(snapRes.data, history, cfg));
+      sendJson(res, 200, buildMultiBoardStatusView(entries, activeEntry?.board ?? activeBoard, activeHistory, cfg));
       return;
     }
     if (pathname === "/status" && method === "POST") {
@@ -1522,16 +2044,31 @@ var createServiceHandler = (options) => {
       const value = typeof body.value === "string" ? body.value : undefined;
       if (actionId === "toggle-ais") {
         const current = getConfig();
-        const nextShowAis = value !== undefined ? value === "on" || value === "true" : !current.showAis;
-        persistConfig({ showAis: nextShowAis });
-        clearBoardCache();
+        const activeBoard = getActiveBoard(current);
+        const nextShowAis = value !== undefined ? value === "on" || value === "true" : !activeBoard.showAis;
+        persistConfig({ boardId: activeBoard.id, showAis: nextShowAis });
+        clearBoardCache(activeBoard);
         sendJson(res, 200, { ok: true, showAis: nextShowAis });
+        return;
+      }
+      if (actionId === "cycle-board") {
+        const current = getConfig();
+        const boards = getEnabledBoards(current);
+        if (boards.length > 1) {
+          const curIdx = boards.findIndex((b) => b.id === getActiveBoard(current).id);
+          const nextBoard = boards[(curIdx + 1) % boards.length];
+          persistSetActiveBoard(nextBoard.id);
+          sendJson(res, 200, { ok: true, activeBoardId: nextBoard.id });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
         return;
       }
       if (actionId === "refresh") {
         clearBoardCache();
         const cfg = getConfig();
-        await fetchBoardSnapshot(cfg, { force: true, fresh: true });
+        const boards = getEnabledBoards(cfg);
+        await Promise.all(boards.map((b) => fetchBoardSnapshot(b, { force: true, fresh: true })));
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -1545,8 +2082,10 @@ var createServiceHandler = (options) => {
       const historyRange = parsedUrl.searchParams.get("range") || (historyWindow === "7d" ? "7d" : "24h");
       const clientRev = parsedUrl.searchParams.get("rev");
       const clientHrev = parsedUrl.searchParams.get("hrev");
+      const boardId = parsedUrl.searchParams.get("board");
       const cfg = getConfig();
       const state = await buildPanelState(cfg, {
+        boardId,
         force: refresh,
         fresh: refresh,
         historyWindow,
@@ -1557,9 +2096,101 @@ var createServiceHandler = (options) => {
       sendJson(res, 200, state);
       return;
     }
+    if (pathname === "/panel/boards/select" && method === "POST") {
+      const body = parseJsonObject(await readBody(req));
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) {
+        sendJson(res, 400, { error: "missing board id" });
+        return;
+      }
+      const nextCfg = persistSetActiveBoard(id);
+      const state = await buildPanelState(nextCfg, { boardId: id, force: false, fresh: false });
+      sendJson(res, 200, state);
+      return;
+    }
+    if (pathname === "/panel/boards/delete" && method === "POST") {
+      const body = parseJsonObject(await readBody(req));
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (!id) {
+        sendJson(res, 400, { error: "missing board id" });
+        return;
+      }
+      try {
+        const nextCfg = persistDeleteBoard(id);
+        clearBoardCache();
+        const state = await buildPanelState(nextCfg, { force: false, fresh: false });
+        sendJson(res, 200, state);
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : "删除失败" });
+      }
+      return;
+    }
+    if (pathname === "/panel/boards" && method === "POST") {
+      const body = parseJsonObject(await readBody(req));
+      const current = getConfig();
+      const existingId = typeof body.id === "string" && body.id.trim() ? body.id.trim() : undefined;
+      const existing = existingId ? resolveBoards(current).find((b) => b.id === existingId) : undefined;
+      const rawUrl = typeof body.url === "string" && body.url.trim() ? body.url.trim() : existing?.url ?? "";
+      if (!rawUrl) {
+        sendJson(res, 400, { ok: false, message: "请输入看板地址 URL" });
+        return;
+      }
+      let normalizedUrl;
+      try {
+        normalizedUrl = normalizeBoardUrl(rawUrl);
+      } catch (err) {
+        sendJson(res, 400, { ok: false, message: err instanceof Error ? err.message : "看板地址格式无效" });
+        return;
+      }
+      const clearPasscode = body.clearPasscode === true;
+      const candidatePasscode = clearPasscode ? "" : typeof body.passcode === "string" && body.passcode.length > 0 ? body.passcode : existing?.passcode ?? "";
+      const candidateShowAis = typeof body.showAis === "boolean" ? body.showAis : existing?.showAis ?? true;
+      const candidateEnabled = typeof body.enabled === "boolean" ? body.enabled : existing?.enabled ?? true;
+      const testFirst = body.testFirst !== false;
+      let testSummary = "已保存看板配置";
+      if (testFirst) {
+        const snapRes = await fetchBoardSnapshot({ url: normalizedUrl, passcode: candidatePasscode }, { force: true, fresh: false, timeoutMs: 8000 });
+        if (!snapRes.ok) {
+          sendJson(res, 200, { ok: false, code: snapRes.code, message: snapRes.message });
+          return;
+        }
+        const agAccounts = snapRes.data.antigravity?.summary?.active_accounts ?? snapRes.data.antigravity?.accounts?.length ?? 0;
+        const aisReady = snapRes.data.aistudio?.account_counts?.ready ?? 0;
+        const aisEnabled = snapRes.data.aistudio?.account_counts?.enabled ?? 0;
+        testSummary = aisEnabled > 0 ? `连接成功：AG ${agAccounts} 号 · AIS ${aisReady}/${aisEnabled} 号就绪` : `连接成功：AG ${agAccounts} 号`;
+      }
+      const { config: nextCfg, board: savedBoard } = persistUpsertBoard({
+        id: existingId,
+        name: typeof body.name === "string" ? body.name : undefined,
+        url: normalizedUrl,
+        passcode: candidatePasscode,
+        clearPasscode,
+        showAis: candidateShowAis,
+        enabled: candidateEnabled,
+        setActive: body.setActive !== false
+      });
+      clearBoardCache();
+      sendJson(res, 200, {
+        ok: true,
+        saved: true,
+        boardId: savedBoard.id,
+        summary: testSummary,
+        config: toPublicConfig(nextCfg, savedBoard.id)
+      });
+      return;
+    }
     if (pathname === "/panel/config" && method === "POST") {
       const body = parseJsonObject(await readBody(req));
       const patch = {};
+      if (typeof body.boardId === "string" && body.boardId.trim()) {
+        patch.boardId = body.boardId.trim();
+      }
+      if (typeof body.activeBoardId === "string" && body.activeBoardId.trim()) {
+        patch.activeBoardId = body.activeBoardId.trim();
+      }
+      if (typeof body.name === "string" && body.name.trim()) {
+        patch.name = body.name.trim();
+      }
       if (typeof body.url === "string") {
         patch.url = normalizeBoardUrl(body.url);
       }
@@ -1572,28 +2203,35 @@ var createServiceHandler = (options) => {
       if (typeof body.showAis === "boolean") {
         patch.showAis = body.showAis;
       }
+      if (typeof body.enabled === "boolean") {
+        patch.enabled = body.enabled;
+      }
       if (typeof body.compactQuota === "boolean") {
         patch.compactQuota = body.compactQuota;
       }
       const nextCfg = persistConfig(patch);
       clearBoardCache();
-      const state = await buildPanelState(nextCfg, { force: true, fresh: false });
+      const state = await buildPanelState(nextCfg, { boardId: patch.boardId ?? patch.activeBoardId, force: true, fresh: false });
       sendJson(res, 200, state);
       return;
     }
     if (pathname === "/panel/test" && method === "POST") {
       const body = parseJsonObject(await readBody(req));
       const current = getConfig();
-      const testUrl = typeof body.url === "string" && body.url.trim() ? normalizeBoardUrl(body.url) : current.url;
+      const targetBoardId = typeof body.boardId === "string" && body.boardId.trim() ? body.boardId.trim() : undefined;
+      const activeBoard = getActiveBoard(current, targetBoardId);
+      const testUrl = typeof body.url === "string" && body.url.trim() ? normalizeBoardUrl(body.url) : activeBoard.url;
       const clearPasscode = body.clearPasscode === true;
-      const testPasscode = clearPasscode ? "" : typeof body.passcode === "string" && body.passcode.length > 0 ? body.passcode : current.passcode;
-      const testShowAis = typeof body.showAis === "boolean" ? body.showAis : current.showAis;
+      const testPasscode = clearPasscode ? "" : typeof body.passcode === "string" && body.passcode.length > 0 ? body.passcode : activeBoard.passcode;
+      const testShowAis = typeof body.showAis === "boolean" ? body.showAis : activeBoard.showAis;
       const testCompactQuota = typeof body.compactQuota === "boolean" ? body.compactQuota : current.compactQuota;
       const candidate = {
+        id: activeBoard.id,
+        name: typeof body.name === "string" && body.name.trim() ? body.name.trim() : activeBoard.name,
         url: testUrl,
         passcode: testPasscode,
         showAis: testShowAis,
-        compactQuota: testCompactQuota
+        enabled: typeof body.enabled === "boolean" ? body.enabled : activeBoard.enabled
       };
       const snapRes = await fetchBoardSnapshot(candidate, { force: true, fresh: false, timeoutMs: 8000 });
       if (!snapRes.ok) {
@@ -1604,13 +2242,17 @@ var createServiceHandler = (options) => {
         });
         return;
       }
+      let savedCfg = current;
       if (body.save === true) {
-        persistConfig({
+        savedCfg = persistConfig({
+          boardId: candidate.id,
+          name: candidate.name,
           url: candidate.url,
           passcode: candidate.passcode,
           clearPasscode,
           showAis: candidate.showAis,
-          compactQuota: candidate.compactQuota
+          enabled: candidate.enabled,
+          compactQuota: testCompactQuota
         });
         clearBoardCache();
       }
@@ -1621,12 +2263,13 @@ var createServiceHandler = (options) => {
         ok: true,
         saved: body.save === true,
         summary: `连接成功：AG ${agAccounts} 号 · AIS ${aisReady}/${aisEnabled} 号就绪`,
-        config: toPublicConfig(candidate)
+        config: toPublicConfig(savedCfg, candidate.id)
       });
       return;
     }
     if (pathname === "/panel/history" && method === "GET") {
       const cfg = getConfig();
+      const activeBoard = getActiveBoard(cfg, parsedUrl.searchParams.get("board"));
       const accountId = parsedUrl.searchParams.get("account") ?? "";
       if (!accountId) {
         sendJson(res, 400, { error: "missing account parameter" });
@@ -1635,7 +2278,7 @@ var createServiceHandler = (options) => {
       const windowKind = parsedUrl.searchParams.get("window") === "7d" ? "7d" : "5h";
       const range = parsedUrl.searchParams.get("range") || (windowKind === "7d" ? "7d" : "24h");
       const clientHrev = parsedUrl.searchParams.get("hrev");
-      const histRes = await fetchAntigravityHistory(cfg, {
+      const histRes = await fetchAntigravityHistory(activeBoard, {
         accountId,
         window: windowKind,
         range,

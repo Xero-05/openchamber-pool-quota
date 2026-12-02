@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type {
   AntigravityHistoryResponse,
   BoardSnapshot,
+  PoolBoardConfig,
   PoolQuotaConfig,
 } from '../shared/types.ts';
 
@@ -16,6 +17,8 @@ const HISTORY_TTL_MS = 20_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const FRESH_REQUEST_TIMEOUT_MS = 12_000;
 
+type BoardEndpointConfig = Pick<PoolQuotaConfig | PoolBoardConfig, 'url' | 'passcode'>;
+
 interface CachedEntry<T> {
   key: string;
   fetchedAtMs: number;
@@ -23,12 +26,22 @@ interface CachedEntry<T> {
   etag?: string;
 }
 
-let snapshotCache: CachedEntry<BoardSnapshot> | null = null;
+const snapshotCache = new Map<string, CachedEntry<BoardSnapshot>>();
 const historyCache = new Map<string, { fetchedAtMs: number; data: AntigravityHistoryResponse; etag?: string }>();
 
-export const clearBoardCache = (): void => {
-  snapshotCache = null;
-  historyCache.clear();
+export const clearBoardCache = (board?: BoardEndpointConfig): void => {
+  if (!board) {
+    snapshotCache.clear();
+    historyCache.clear();
+    return;
+  }
+  const prefix = cacheKeyOf(board);
+  snapshotCache.delete(prefix);
+  for (const k of historyCache.keys()) {
+    if (k.startsWith(`${prefix}|`)) {
+      historyCache.delete(k);
+    }
+  }
 };
 
 const passcodeFingerprint = (passcode: string): string => (
@@ -37,9 +50,9 @@ const passcodeFingerprint = (passcode: string): string => (
     : 'open'
 );
 
-const cacheKeyOf = (cfg: PoolQuotaConfig): string => `${cfg.url}|${passcodeFingerprint(cfg.passcode)}`;
+const cacheKeyOf = (cfg: BoardEndpointConfig): string => `${cfg.url}|${passcodeFingerprint(cfg.passcode)}`;
 
-const buildHeaders = (cfg: PoolQuotaConfig, etag?: string): Record<string, string> => {
+const buildHeaders = (cfg: BoardEndpointConfig, etag?: string): Record<string, string> => {
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
@@ -60,14 +73,14 @@ const parsePositiveHeaderInt = (res: Response, headerName: string): number | nul
 };
 
 export const fetchBoardSnapshot = async (
-  cfg: PoolQuotaConfig,
+  cfg: BoardEndpointConfig,
   options: { force?: boolean; fresh?: boolean; timeoutMs?: number } = {},
 ): Promise<BoardFetchResult<BoardSnapshot>> => {
   const now = Date.now();
   const key = cacheKeyOf(cfg);
   const bypassCache = Boolean(options.force || options.fresh);
   const useFresh = options.fresh ?? Boolean(options.force);
-  const cached = snapshotCache && snapshotCache.key === key ? snapshotCache : null;
+  const cached = snapshotCache.get(key) ?? null;
 
   if (!bypassCache && cached && now - cached.fetchedAtMs < SNAPSHOT_TTL_MS) {
     return { ok: true, data: cached.data, fetchedAtMs: cached.fetchedAtMs };
@@ -95,9 +108,7 @@ export const fetchBoardSnapshot = async (
   }
 
   if (response.status === 401 || response.status === 403) {
-    if (snapshotCache?.key === key) {
-      snapshotCache = null;
-    }
+    snapshotCache.delete(key);
     return {
       ok: false,
       code: 'unauthorized',
@@ -117,7 +128,7 @@ export const fetchBoardSnapshot = async (
     }
     const nextEtag = response.headers.get('ETag')?.trim() || cached.etag;
     const fetchedAtMs = Date.now();
-    snapshotCache = { key, fetchedAtMs, data: cloned, etag: nextEtag };
+    snapshotCache.set(key, { key, fetchedAtMs, data: cloned, etag: nextEtag });
     return { ok: true, data: cloned, fetchedAtMs };
   }
 
@@ -160,12 +171,12 @@ export const fetchBoardSnapshot = async (
   const data = parsed as BoardSnapshot;
   const fetchedAtMs = Date.now();
   const etag = response.headers.get('ETag')?.trim() || undefined;
-  snapshotCache = { key, fetchedAtMs, data, etag };
+  snapshotCache.set(key, { key, fetchedAtMs, data, etag });
   return { ok: true, data, fetchedAtMs };
 };
 
 export const fetchAntigravityHistory = async (
-  cfg: PoolQuotaConfig,
+  cfg: BoardEndpointConfig,
   params: { accountId: string; window?: '5h' | '7d'; range?: string; force?: boolean },
 ): Promise<BoardFetchResult<AntigravityHistoryResponse>> => {
   const windowKind = params.window ?? '5h';

@@ -22,8 +22,10 @@ import type {
   AntigravityHistoryResponse,
   AntigravityWindow,
   BoardSnapshot,
+  PoolBoardConfig,
   PoolQuotaConfig,
 } from '../shared/types.ts';
+import type { BoardFetchResult } from './client.ts';
 
 const WINDOW_ORDER = ['gemini_5h', 'gemini_weekly', 'claude_5h', 'claude_weekly'];
 const CORE_AIS_MODELS = ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-hydrogen'];
@@ -305,6 +307,165 @@ export const buildStatusView = (
   return {
     rows,
     controls: [
+      { kind: 'button', id: 'refresh', label: '刷新' },
+    ],
+  };
+};
+
+export const buildMultiBoardStatusView = (
+  entries: Array<{ board: PoolBoardConfig; result: BoardFetchResult<BoardSnapshot> }>,
+  activeBoard: PoolBoardConfig,
+  activeHistory: AntigravityHistoryResponse | null,
+  cfg: PoolQuotaConfig,
+): GuestStatusView => {
+  if (entries.length <= 1) {
+    const only = entries[0];
+    if (!only || !only.result.ok) {
+      return buildStatusErrorView(
+        { url: activeBoard.url, passcode: activeBoard.passcode, showAis: activeBoard.showAis, compactQuota: cfg.compactQuota },
+        only && !only.result.ok ? only.result.message : '尚未配置看板',
+        only && !only.result.ok ? only.result.code : 'unreachable',
+      );
+    }
+    return buildStatusView(only.result.data, activeHistory, {
+      url: activeBoard.url,
+      passcode: activeBoard.passcode,
+      showAis: activeBoard.showAis,
+      compactQuota: cfg.compactQuota,
+    });
+  }
+
+  const rows: GuestStatusRow[] = [];
+  const alerts: string[] = [];
+  const pushRow = (row: GuestStatusRow): void => {
+    if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX) rows.push(row);
+  };
+
+  const onlineCount = entries.filter((e) => e.result.ok).length;
+  pushRow({
+    kind: 'line',
+    id: 'pool-multi-header',
+    label: `多看板 (${onlineCount}/${entries.length})`,
+    dot: onlineCount === entries.length ? 'success' : onlineCount > 0 ? 'warning' : 'error',
+    value: `当前：${activeBoard.name}${activeBoard.showAis ? ' · AIS开' : ''}`,
+    actions: [
+      {
+        kind: 'switch',
+        id: 'toggle-ais',
+        label: `${activeBoard.name} 显示 AIS`,
+        checked: activeBoard.showAis,
+      },
+    ],
+  });
+
+  // Per-board compact summary bars (Gemini 5h + Gemini 7d for each board)
+  for (const { board, result } of entries) {
+    const bId = toKebabId(board.id, 'board');
+    if (!result.ok) {
+      pushRow({
+        kind: 'line',
+        id: `board-${bId}-err`,
+        label: truncate(board.name, 40),
+        dot: 'error',
+        value: result.code === 'unauthorized' ? '口令无效' : '离线',
+        valueTone: 'error',
+      });
+      alerts.push(`${board.name} 不可达`);
+      continue;
+    }
+
+    const ag = result.data.antigravity;
+    const primary = ag?.accounts?.[0];
+    const wins = primary?.windows ?? [];
+    const sorted = [...wins].sort((a, b) => {
+      const ia = WINDOW_ORDER.indexOf(a.key);
+      const ib = WINDOW_ORDER.indexOf(b.key);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+
+    const isActive = board.id === activeBoard.id;
+    const maxWins = isActive ? Math.min(4, sorted.length) : Math.min(2, sorted.length);
+    for (const win of sorted.slice(0, maxWins)) {
+      const rem = clampPercent(win.remaining_percent);
+      const tone = toneForRemaining(rem);
+      const resetPart = win.reset_at_ms > 0 ? ` · ${formatCountdown(win.reset_at_ms)}` : '';
+      const shortWin = win.key === 'gemini_5h'
+        ? 'G5h'
+        : win.key === 'gemini_weekly'
+          ? 'G7d'
+          : win.key === 'claude_5h'
+            ? 'C5h'
+            : win.key === 'claude_weekly'
+              ? 'C7d'
+              : (win.label || win.key);
+      pushRow({
+        kind: 'line',
+        id: `b-${bId}-${toKebabId(win.key, 'w')}`,
+        label: truncate(`${board.name} ${shortWin}`, 40),
+        content: { kind: 'bar', value: rem, tone },
+        value: truncate(`${formatPercent(rem)}${resetPart}`, 80),
+        valueTone: tone === 'success' ? 'default' : tone,
+      });
+      if (rem < 20) alerts.push(`${board.name} ${shortWin} 仅剩 ${formatPercent(rem)}`);
+    }
+  }
+
+  // Active board 24h trend sparkline
+  const geminiSeries = activeHistory?.series?.find((s) => s.key === 'gemini_5h' && s.points.length >= 2)
+    ?? activeHistory?.series?.find((s) => s.points.length >= 2);
+  if (geminiSeries) {
+    const vals = geminiSeries.points.map((pt) => clampPercent(pt[1])).slice(-GUEST_STATUS_VIEW_CHART_POINTS_MAX);
+    const step = activeHistory?.sample_step_sec && activeHistory.sample_step_sec > 0 && activeHistory.sample_step_sec <= 3600
+      ? activeHistory.sample_step_sec
+      : 900;
+    const latest = vals[vals.length - 1] ?? 0;
+    pushRow({
+      kind: 'line',
+      id: 'ag-trend-24h',
+      label: truncate(`${activeBoard.name} 趋势`, 40),
+      content: {
+        kind: 'chart',
+        values: vals,
+        max: 100,
+        tone: toneForRemaining(latest) === 'success' ? 'accent' : toneForRemaining(latest),
+        unit: 'percent',
+        step,
+      },
+      value: `${geminiSeries.label} ${formatPercent(latest)}`,
+    });
+  }
+
+  // Quick-open chips for all boards
+  if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX - (alerts.length > 0 ? 1 : 0)) {
+    pushRow({
+      kind: 'line',
+      id: 'board-links',
+      label: '打开看板',
+      content: {
+        kind: 'chips',
+        chips: entries.slice(0, 4).map(({ board }) => ({
+          id: `open-${toKebabId(board.id, 'b')}`,
+          label: truncate(board.name, 20),
+          tone: board.id === activeBoard.id ? 'accent' : 'info',
+          url: board.url,
+        })),
+      },
+    });
+  }
+
+  if (alerts.length > 0) {
+    pushRow({
+      kind: 'note',
+      id: 'quota-alert',
+      text: truncate(`预警：${alerts.join('；')}`, GUEST_STATUS_VIEW_NOTE_MAX),
+      tone: 'warning',
+    });
+  }
+
+  return {
+    rows,
+    controls: [
+      { kind: 'button', id: 'cycle-board', label: '切换看板' },
       { kind: 'button', id: 'refresh', label: '刷新' },
     ],
   };

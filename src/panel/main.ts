@@ -35,6 +35,7 @@ import type {
   PanelHistorySeries,
   PanelStateDataResponse,
   PanelStateResponse,
+  PublicPoolBoardConfig,
 } from '../shared/types.ts';
 import { syncHistoryEstimatedPointsFromSnapshot } from './history-sync.ts';
 import { bindPopTip, createPopTipController, type PopTipController } from './pop-tip.ts';
@@ -282,11 +283,53 @@ let currentRev: string | null = null;
 let lastFetchedAtMs = 0;
 let settingsExpanded = false;
 let aisFullExpanded = false;
+let editingBoardId: string | '__new__' | null = null;
+let draftName = '';
 let draftUrl = 'http://127.0.0.1:18380';
 let draftPasscode = '';
+let draftShowAis = true;
+let draftEnabled = true;
 let draftDirty = false;
+let switchingBoard = false;
 let settingsFeedback: { tone: 'success' | 'error' | 'info'; text: string } | null = null;
 let activeScrubCount = 0;
+
+const getBoardsList = (): PublicPoolBoardConfig[] => {
+  const cfg = currentState?.config;
+  if (!cfg) return [];
+  if (Array.isArray(cfg.boards) && cfg.boards.length > 0) return cfg.boards;
+  return [
+    {
+      id: cfg.activeBoardId || 'default',
+      name: urlHostLabel(cfg.url),
+      url: cfg.url,
+      hasPasscode: cfg.hasPasscode,
+      showAis: cfg.showAis,
+      enabled: true,
+    },
+  ];
+};
+
+const getActiveBoardId = (): string => (
+  currentState?.config.activeBoardId || getBoardsList()[0]?.id || 'default'
+);
+
+const syncDraftFromBoard = (board: PublicPoolBoardConfig | null): void => {
+  if (!board) {
+    draftName = '';
+    draftUrl = '';
+    draftPasscode = '';
+    draftShowAis = false;
+    draftEnabled = true;
+  } else {
+    draftName = board.name;
+    draftUrl = board.url;
+    draftPasscode = '';
+    draftShowAis = board.showAis;
+    draftEnabled = board.enabled;
+  }
+  draftDirty = false;
+};
 
 interface CachedPanelHistory {
   data: PanelAntigravityHistoryResponse;
@@ -1071,6 +1114,7 @@ const mountChartContent = (
 
   void callService<PanelHistoryResponse>('GET', '/panel/history', {
     query: {
+      board: getActiveBoardId(),
       account: acct.id,
       window: win,
       range: win === '7d' ? '7d' : '24h',
@@ -1788,17 +1832,29 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
   showAisSwitchHandle = null;
   compactSwitchHandle = null;
 
-  const hasPasscode = currentState?.config.hasPasscode === true;
-  const showAis = currentState?.config.showAis ?? true;
+  const boards = getBoardsList();
+  const activeId = getActiveBoardId();
+  const activeBoard = boards.find((b) => b.id === activeId) ?? boards[0] ?? null;
   const compactQuota = currentState?.config.compactQuota ?? true;
-  const url = currentState?.config.url ?? draftUrl;
+
+  const isAddingNew = editingBoardId === '__new__';
+  const editingBoard = isAddingNew
+    ? null
+    : (boards.find((b) => b.id === (editingBoardId || activeId)) ?? activeBoard);
+
+  if (!draftDirty && !isAddingNew && editingBoard) {
+    draftName = editingBoard.name;
+    draftUrl = editingBoard.url;
+    draftShowAis = editingBoard.showAis;
+    draftEnabled = editingBoard.enabled;
+  }
 
   const frag = document.createDocumentFragment();
 
   const toggleBtn = el('button', 'pq-settings-toggle');
   toggleBtn.type = 'button';
   toggleBtn.setAttribute('aria-expanded', String(settingsExpanded));
-  toggleBtn.appendChild(el('span', 'pq-card-title', '连接与显示设置'));
+  toggleBtn.appendChild(el('span', 'pq-card-title', '连接与看板管理'));
   const chevron = el('span', `pq-chevron${settingsExpanded ? ' is-open' : ''}`, '▾');
   toggleBtn.appendChild(chevron);
   toggleBtn.addEventListener('click', () => {
@@ -1809,11 +1865,11 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
   frag.appendChild(toggleBtn);
 
   if (!settingsExpanded) {
+    const enabledCount = boards.filter((b) => b.enabled).length;
     const parts = [
-      showAis ? 'AIS 显示' : 'AIS 隐藏',
+      `${boards.length} 个看板 (${enabledCount} 启用)`,
+      activeBoard ? activeBoard.name : urlHostLabel(currentState?.config.url ?? draftUrl),
       compactQuota ? '紧凑文案' : '详细文案',
-      urlHostLabel(url),
-      hasPasscode ? '已设口令' : '无口令',
     ];
     frag.appendChild(el('div', 'pq-settings-summary pq-mono', parts.join(' · ')));
     card.replaceChildren(frag);
@@ -1822,43 +1878,96 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
 
   const body = el('div', 'pq-settings-body');
 
-  // Section 1: Display Preferences (moved down from top to free first screen!)
-  const displayGroup = el('div', 'pq-settings-group');
-  displayGroup.appendChild(el('div', 'pq-settings-section-label', '显示偏好'));
-
-  const showAisRoot = el('div');
-  showAisSwitchHandle = mountSwitch(showAisRoot, {
-    label: '显示 AIStudio 号池',
-    description: '同时控制顶栏/Usage 总卡、Work Status 与本面板是否展示 AIS 模型余量',
-    checked: showAis,
-    disabled: savingShowAis,
-    onChange: (checked) => void toggleShowAis(checked),
+  // Section 1: Saved Boards List
+  const boardsGroup = el('div', 'pq-settings-group');
+  const boardsHead = el('div', 'pq-card-head');
+  boardsHead.appendChild(el('div', 'pq-settings-section-label', `已配置看板 (${boards.length})`));
+  const addNewBtn = el('button', 'pq-mini-btn', '+ 添加看板');
+  addNewBtn.type = 'button';
+  addNewBtn.disabled = saving;
+  addNewBtn.addEventListener('click', () => {
+    editingBoardId = '__new__';
+    settingsFeedback = null;
+    syncDraftFromBoard(null);
+    draftDirty = true;
+    renderSettingsCardContent(card);
   });
-  settingsDisposers.push(() => showAisSwitchHandle?.dispose());
-  displayGroup.appendChild(showAisRoot);
+  boardsHead.appendChild(addNewBtn);
+  boardsGroup.appendChild(boardsHead);
 
-  const compactRoot = el('div');
-  compactSwitchHandle = mountSwitch(compactRoot, {
-    label: '紧凑配额文案（适配手机端）',
-    description: '精简手机端浮层与 Usage 总卡文案避免窄屏叠字；本面板始终展示完整数据',
-    checked: compactQuota,
-    disabled: savingCompact,
-    onChange: (checked) => void toggleCompactQuota(checked),
-  });
-  settingsDisposers.push(() => compactSwitchHandle?.dispose());
-  displayGroup.appendChild(compactRoot);
+  const listEl = el('div', 'pq-board-list');
+  for (const b of boards) {
+    const isRowEditing = !isAddingNew && editingBoard?.id === b.id;
+    const row = el('div', `pq-board-item${isRowEditing ? ' is-editing' : ''}`);
+    const info = el('div', 'pq-board-item-info');
+    const top = el('div', 'pq-board-item-top');
+    top.appendChild(el('span', 'pq-board-item-name', b.name));
+    if (b.id === activeId) {
+      top.appendChild(el('span', 'pq-sample-age', '当前'));
+    }
+    if (!b.enabled) {
+      top.appendChild(el('span', 'pq-sample-age is-stale', '总卡隐藏'));
+    }
+    info.appendChild(top);
+    info.appendChild(el(
+      'div',
+      'pq-board-item-url pq-mono',
+      `${urlHostLabel(b.url)} · ${b.showAis ? 'AIS开' : '仅AG'} · ${b.hasPasscode ? '有口令' : '无口令'}`,
+    ));
+    row.appendChild(info);
 
-  body.appendChild(displayGroup);
+    const btns = el('div', 'pq-board-item-btns');
+    const editBtn = el('button', 'pq-mini-btn', isRowEditing ? '编辑中' : '编辑');
+    editBtn.type = 'button';
+    editBtn.disabled = saving;
+    editBtn.addEventListener('click', () => {
+      editingBoardId = b.id;
+      settingsFeedback = null;
+      syncDraftFromBoard(b);
+      renderSettingsCardContent(card);
+    });
+    btns.appendChild(editBtn);
 
-  // Section 2: Board Connection
+    if (boards.length > 1) {
+      const delBtn = el('button', 'pq-mini-btn is-danger', '删除');
+      delBtn.type = 'button';
+      delBtn.disabled = saving;
+      delBtn.addEventListener('click', () => void removeBoard(b.id, b.name));
+      btns.appendChild(delBtn);
+    }
+    row.appendChild(btns);
+    listEl.appendChild(row);
+  }
+  boardsGroup.appendChild(listEl);
+  body.appendChild(boardsGroup);
+
+  // Section 2: Add / Edit Board Form
   const connGroup = el('div', 'pq-settings-group');
-  connGroup.appendChild(el('div', 'pq-settings-section-label', '看板连接'));
+  connGroup.appendChild(el(
+    'div',
+    'pq-settings-section-label',
+    isAddingNew ? '添加新看板' : `编辑看板：${editingBoard?.name ?? ''}`,
+  ));
+
+  const nameRoot = el('div');
+  const nameField = mountTextField(nameRoot, {
+    label: '看板名称（显示在标签与 Usage 总卡前缀）',
+    value: draftName,
+    placeholder: '例如 Xero05、Indor、公司号池',
+    onChange: (value) => {
+      draftName = value;
+      draftDirty = true;
+      nameField.update({ value });
+    },
+  });
+  settingsDisposers.push(() => nameField.dispose());
+  connGroup.appendChild(nameRoot);
 
   const urlRoot = el('div');
   const urlField = mountTextField(urlRoot, {
     label: '看板地址 URL',
     value: draftUrl,
-    placeholder: 'http://127.0.0.1:18380 或 https://your-board.example.com',
+    placeholder: 'https://gemini.xero05.com 或 http://127.0.0.1:18380',
     mono: true,
     onChange: (value) => {
       draftUrl = value;
@@ -1869,6 +1978,7 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
   settingsDisposers.push(() => urlField.dispose());
   connGroup.appendChild(urlRoot);
 
+  const hasPasscode = !isAddingNew && Boolean(editingBoard?.hasPasscode);
   const passRoot = el('div');
   const passField = mountTextField(passRoot, {
     label: '访问口令 (X-View-Passcode)',
@@ -1878,11 +1988,46 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
     helper: '仅写入本机 0600 配置文件，不会回显给前端或暴露给对话上下文。',
     onChange: (value) => {
       draftPasscode = value;
+      draftDirty = true;
       passField.update({ value });
     },
   });
   settingsDisposers.push(() => passField.dispose());
   connGroup.appendChild(passRoot);
+
+  const boardAisRoot = el('div');
+  const boardAisSwitch = mountSwitch(boardAisRoot, {
+    label: '显示此看板的 AIStudio 号池',
+    description: '如该域名仅部署 Antigravity（如自建 CLIProxyAPI 看板）建议关闭',
+    checked: draftShowAis,
+    disabled: saving,
+    onChange: (checked) => {
+      draftShowAis = checked;
+      draftDirty = true;
+      boardAisSwitch.update({ checked });
+      if (!isAddingNew && editingBoard && editingBoard.id === activeId && !draftPasscode && draftUrl === editingBoard.url && draftName === editingBoard.name && draftEnabled === editingBoard.enabled) {
+        void toggleShowAis(checked);
+      }
+    },
+  });
+  showAisSwitchHandle = boardAisSwitch;
+  settingsDisposers.push(() => boardAisSwitch.dispose());
+  connGroup.appendChild(boardAisRoot);
+
+  const boardEnabledRoot = el('div');
+  const boardEnabledSwitch = mountSwitch(boardEnabledRoot, {
+    label: '纳入 Usage 总卡、顶栏与 Work Status',
+    description: '开启后此看板将与其他启用看板一起汇总显示在 OpenChamber 顶栏与 Usage 页',
+    checked: draftEnabled,
+    disabled: saving,
+    onChange: (checked) => {
+      draftEnabled = checked;
+      draftDirty = true;
+      boardEnabledSwitch.update({ checked });
+    },
+  });
+  settingsDisposers.push(() => boardEnabledSwitch.dispose());
+  connGroup.appendChild(boardEnabledRoot);
 
   if (settingsFeedback) {
     const fbRoot = el('div');
@@ -1897,11 +2042,11 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
   const actions = el('div', 'pq-settings-actions');
   const saveRoot = el('div');
   const saveHandle = mountButton(saveRoot, {
-    label: saving ? '测试中...' : '测试并保存',
+    label: saving ? '测试中...' : (isAddingNew ? '测试并添加' : '测试并保存'),
     size: 'sm',
     loading: saving,
     disabled: saving,
-    onClick: () => void testAndSaveSettings(false),
+    onClick: () => void testAndSaveBoard(false),
   });
   settingsDisposers.push(() => saveHandle.dispose());
   actions.appendChild(saveRoot);
@@ -1913,14 +2058,49 @@ const renderSettingsCardContent = (card: HTMLElement): void => {
       variant: 'outline',
       size: 'sm',
       disabled: saving,
-      onClick: () => void testAndSaveSettings(true),
+      onClick: () => void testAndSaveBoard(true),
     });
     settingsDisposers.push(() => clearHandle.dispose());
     actions.appendChild(clearRoot);
   }
 
+  if (isAddingNew) {
+    const cancelRoot = el('div');
+    const cancelHandle = mountButton(cancelRoot, {
+      label: '取消',
+      variant: 'ghost',
+      size: 'sm',
+      disabled: saving,
+      onClick: () => {
+        editingBoardId = null;
+        settingsFeedback = null;
+        syncDraftFromBoard(activeBoard);
+        renderSettingsCardContent(card);
+      },
+    });
+    settingsDisposers.push(() => cancelHandle.dispose());
+    actions.appendChild(cancelRoot);
+  }
+
   connGroup.appendChild(actions);
   body.appendChild(connGroup);
+
+  // Section 3: Global Display Preferences
+  const displayGroup = el('div', 'pq-settings-group');
+  displayGroup.appendChild(el('div', 'pq-settings-section-label', '全局显示偏好'));
+
+  const compactRoot = el('div');
+  compactSwitchHandle = mountSwitch(compactRoot, {
+    label: '紧凑配额文案（适配手机端）',
+    description: '精简手机端浮层与 Usage 总卡文案避免窄屏叠字；本面板始终展示完整数据',
+    checked: compactQuota,
+    disabled: savingCompact,
+    onChange: (checked) => void toggleCompactQuota(checked),
+  });
+  settingsDisposers.push(() => compactSwitchHandle?.dispose());
+  displayGroup.appendChild(compactRoot);
+
+  body.appendChild(displayGroup);
   frag.appendChild(body);
   card.replaceChildren(frag);
 };
@@ -1964,6 +2144,7 @@ const refreshAdditionalAccountHistories = (snapshot: PanelBoardSnapshot, force: 
     historyInFlight.add(key);
     void callService<PanelHistoryResponse>('GET', '/panel/history', {
       query: {
+        board: getActiveBoardId(),
         account: acct.id,
         window: win,
         range: win === '7d' ? '7d' : '24h',
@@ -2016,6 +2197,7 @@ const loadState = async (force = false, silent = false): Promise<void> => {
   try {
     const state = await callService<PanelStateResponse>('GET', '/panel/state', {
       query: {
+        ...(currentState?.config.activeBoardId ? { board: currentState.config.activeBoardId } : {}),
         ...(force ? { refresh: '1', force: '1' } : {}),
         window: primaryWin,
         range: primaryWin === '7d' ? '7d' : '24h',
@@ -2085,8 +2267,17 @@ const loadState = async (force = false, silent = false): Promise<void> => {
       }
     }
 
-    if (!draftDirty) {
-      draftUrl = state.config.url;
+    if (!draftDirty && editingBoardId !== '__new__') {
+      const boards = state.config.boards ?? [];
+      const activeB = boards.find((b) => b.id === state.config.activeBoardId) ?? boards[0];
+      if (activeB) {
+        draftName = activeB.name;
+        draftUrl = activeB.url;
+        draftShowAis = activeB.showAis;
+        draftEnabled = activeB.enabled;
+      } else {
+        draftUrl = state.config.url;
+      }
     }
     if (state.errorCode === 'unauthorized' || state.errorCode === 'unreachable') {
       settingsExpanded = true;
@@ -2127,7 +2318,7 @@ const toggleShowAis = async (next: boolean): Promise<void> => {
   }
   try {
     const updated = await callService<PanelStateDataResponse>('POST', '/panel/config', {
-      body: { showAis: next },
+      body: { boardId: getActiveBoardId(), showAis: next },
     });
     currentState = updated;
     currentRev = updated.error ? null : (updated.rev ?? null);
@@ -2193,19 +2384,86 @@ const toggleCompactQuota = async (next: boolean): Promise<void> => {
   }
 };
 
-const testAndSaveSettings = async (clearPasscode = false): Promise<void> => {
+const selectBoard = async (boardId: string): Promise<void> => {
+  if (switchingBoard || boardId === getActiveBoardId()) return;
+  switchingBoard = true;
+  currentRev = null;
+  historyCache.clear();
+  editingBoardId = null;
+  settingsFeedback = null;
+  draftDirty = false;
+  refreshBtnHandle?.update({ loading: true });
+  try {
+    const updated = await callService<PanelStateDataResponse>('POST', '/panel/boards/select', {
+      body: { id: boardId },
+    });
+    currentState = updated;
+    currentRev = updated.error ? null : (updated.rev ?? null);
+    if (!updated.error) {
+      lastFetchedAtMs = updated.fetchedAtMs || Date.now();
+    }
+    cacheHistory(updated.history, updated.hrev, updated.fetchedAtMs || Date.now());
+    const nextB = (updated.config.boards ?? []).find((b) => b.id === updated.config.activeBoardId) ?? null;
+    syncDraftFromBoard(nextB);
+    resetAutoRefreshTimer();
+    render();
+    if (updated.snapshot) {
+      refreshAdditionalAccountHistories(updated.snapshot, false);
+    }
+  } catch (err) {
+    void host.toast({ kind: 'error', message: err instanceof Error ? err.message : '切换看板失败' });
+  } finally {
+    switchingBoard = false;
+    refreshBtnHandle?.update({ loading: false });
+  }
+};
+
+const removeBoard = async (boardId: string, boardName: string): Promise<void> => {
+  if (saving) return;
   saving = true;
+  settingsFeedback = { tone: 'info', text: `正在删除看板 ${boardName}...` };
+  if (settingsCardEl) renderSettingsCardContent(settingsCardEl);
+  try {
+    const updated = await callService<PanelStateDataResponse>('POST', '/panel/boards/delete', {
+      body: { id: boardId },
+    });
+    currentState = updated;
+    currentRev = updated.error ? null : (updated.rev ?? null);
+    historyCache.clear();
+    editingBoardId = null;
+    const nextB = (updated.config.boards ?? []).find((b) => b.id === updated.config.activeBoardId) ?? null;
+    syncDraftFromBoard(nextB);
+    settingsFeedback = { tone: 'success', text: `已删除看板 ${boardName}` };
+    void host.toast({ kind: 'success', message: `已删除看板 ${boardName}` });
+    render();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '删除失败';
+    settingsFeedback = { tone: 'error', text: msg };
+    void host.toast({ kind: 'error', message: msg });
+  } finally {
+    saving = false;
+    if (settingsCardEl) renderSettingsCardContent(settingsCardEl);
+  }
+};
+
+const testAndSaveBoard = async (clearPasscode = false): Promise<void> => {
+  saving = true;
+  const isAddingNew = editingBoardId === '__new__';
+  const targetId = isAddingNew ? undefined : (editingBoardId || getActiveBoardId());
   settingsFeedback = { tone: 'info', text: '正在测试连接...' };
   if (settingsCardEl) renderSettingsCardContent(settingsCardEl);
   try {
-    const res = await callService<{ ok: boolean; summary?: string; message?: string }>('POST', '/panel/test', {
+    const res = await callService<{ ok: boolean; boardId?: string; summary?: string; message?: string }>('POST', '/panel/boards', {
       body: {
+        ...(targetId ? { id: targetId } : {}),
+        ...(draftName.trim() ? { name: draftName.trim() } : {}),
         url: draftUrl.trim() || 'http://127.0.0.1:18380',
         ...(draftPasscode ? { passcode: draftPasscode } : {}),
         ...(clearPasscode ? { clearPasscode: true } : {}),
-        showAis: currentState?.config.showAis ?? true,
-        compactQuota: currentState?.config.compactQuota ?? true,
-        save: true,
+        showAis: draftShowAis,
+        enabled: draftEnabled,
+        setActive: true,
+        testFirst: true,
       },
     });
     if (!res.ok) {
@@ -2215,10 +2473,17 @@ const testAndSaveSettings = async (clearPasscode = false): Promise<void> => {
     }
     draftPasscode = '';
     draftDirty = false;
+    editingBoardId = null;
     currentRev = null;
     historyCache.clear();
+    if (currentState && res.boardId) {
+      currentState = {
+        ...currentState,
+        config: { ...currentState.config, activeBoardId: res.boardId },
+      };
+    }
     settingsFeedback = { tone: 'success', text: res.summary || '连接成功并已保存' };
-    void host.toast({ kind: 'success', message: res.summary || '配置已保存' });
+    void host.toast({ kind: 'success', message: res.summary || '看板配置已保存' });
     resetAutoRefreshTimer();
     await loadState(true, false);
   } catch (err) {
@@ -2339,6 +2604,43 @@ const render = (): void => {
 
   header.appendChild(actions);
   wrap.appendChild(header);
+
+  // Multi-Board Switcher Bar (switch across configured domains or click + to add a new one)
+  const boards = getBoardsList();
+  if (boards.length > 0) {
+    const activeId = getActiveBoardId();
+    const boardBar = el('div', 'pq-board-bar');
+    for (const b of boards) {
+      const pill = el(
+        'button',
+        `pq-board-pill${b.id === activeId ? ' is-active' : ''}${!b.enabled ? ' is-dim' : ''}`,
+        b.name,
+      );
+      pill.type = 'button';
+      pill.title = `${b.name} (${b.url})${b.enabled ? '' : ' · 未纳入总卡'}`;
+      pill.addEventListener('click', () => void selectBoard(b.id));
+      boardBar.appendChild(pill);
+    }
+    const quickAdd = el('button', 'pq-board-add', '+ 添加');
+    quickAdd.type = 'button';
+    quickAdd.title = '添加新的 Pool Status Board 域名';
+    quickAdd.addEventListener('click', () => {
+      settingsExpanded = true;
+      editingBoardId = '__new__';
+      settingsFeedback = null;
+      syncDraftFromBoard(null);
+      draftDirty = true;
+      syncGearButtonState();
+      if (settingsCardEl) {
+        renderSettingsCardContent(settingsCardEl);
+        requestAnimationFrame(() => {
+          settingsCardEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        });
+      }
+    });
+    boardBar.appendChild(quickAdd);
+    wrap.appendChild(boardBar);
+  }
 
   // Error banner (when needed)
   if (currentState?.error) {

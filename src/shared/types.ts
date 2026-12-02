@@ -1,8 +1,28 @@
+export interface PoolBoardConfig {
+  id: string;
+  name: string;
+  url: string;
+  passcode: string;
+  showAis: boolean;
+  enabled: boolean;
+}
+
+export interface PublicPoolBoardConfig {
+  id: string;
+  name: string;
+  url: string;
+  hasPasscode: boolean;
+  showAis: boolean;
+  enabled: boolean;
+}
+
 export interface PoolQuotaConfig {
   url: string;
   passcode: string;
   showAis: boolean;
   compactQuota: boolean;
+  activeBoardId?: string;
+  boards?: PoolBoardConfig[];
 }
 
 export interface PublicPoolQuotaConfig {
@@ -10,6 +30,8 @@ export interface PublicPoolQuotaConfig {
   hasPasscode: boolean;
   showAis: boolean;
   compactQuota: boolean;
+  activeBoardId?: string;
+  boards?: PublicPoolBoardConfig[];
 }
 
 export interface AntigravityWindow {
