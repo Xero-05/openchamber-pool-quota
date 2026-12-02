@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import {
   QUOTA_PROVIDER_PATH,
@@ -16,13 +17,24 @@ import {
   toPublicConfig,
   upsertBoard,
 } from '../shared/config.ts';
-import type { PanelStateResponse, PoolBoardConfig, PoolQuotaConfig } from '../shared/types.ts';
+import type {
+  PanelBoardStateEntry,
+  PanelStateResponse,
+  PoolBoardConfig,
+  PoolQuotaConfig,
+} from '../shared/types.ts';
 import {
   clearBoardCache,
   fetchAntigravityHistory,
   fetchBoardSnapshot,
 } from './client.ts';
-import { negotiatePanelHistory, negotiatePanelState } from './panel-projection.ts';
+import {
+  computeHistoryRev,
+  negotiatePanelHistory,
+  negotiatePanelState,
+  projectPanelHistory,
+  projectPanelSnapshot,
+} from './panel-projection.ts';
 import { buildMultiBoardQuotaUsageData } from './quota-view.ts';
 import { buildMultiBoardStatusView } from './status-view.ts';
 
@@ -69,6 +81,122 @@ export interface ServiceHandlerOptions {
   deleteBoardFn?: typeof deleteBoard;
   setActiveBoardFn?: typeof setActiveBoard;
 }
+
+export const buildMultiBoardPanelState = async (
+  cfg: PoolQuotaConfig,
+  options: {
+    boardIds?: string[] | null;
+    force?: boolean;
+    fresh?: boolean;
+    historyWindow?: '5h' | '7d';
+    historyRange?: string;
+    clientRev?: string | null;
+  } = {},
+): Promise<PanelStateResponse> => {
+  const allBoards = resolveBoards(cfg);
+  const publicConfig = toPublicConfig(cfg);
+  const requestedIds = options.boardIds && options.boardIds.length > 0
+    ? new Set(options.boardIds.map((id) => id.trim()).filter(Boolean))
+    : null;
+  const selectedBoards = requestedIds
+    ? allBoards.filter((b) => requestedIds.has(b.id))
+    : allBoards;
+  const targets = selectedBoards.length > 0 ? selectedBoards : [getActiveBoard(cfg)];
+
+  const entries: PanelBoardStateEntry[] = await Promise.all(
+    targets.map(async (board): Promise<PanelBoardStateEntry> => {
+      const snapRes = await fetchBoardSnapshot(board, { force: options.force, fresh: options.fresh });
+      if (!snapRes.ok) {
+        return {
+          boardId: board.id,
+          boardName: board.name,
+          boardUrl: board.url,
+          showAis: board.showAis,
+          enabled: board.enabled,
+          snapshot: null,
+          history: null,
+          error: snapRes.message,
+          errorCode: snapRes.code,
+          fetchedAtMs: snapRes.fetchedAtMs,
+        };
+      }
+
+      const projectedSnap = projectPanelSnapshot(snapRes.data, { showAis: board.showAis });
+      let projectedHist = null;
+      let hrev: string | undefined;
+      const firstAccountId = snapRes.data.antigravity?.accounts?.[0]?.id;
+      if (firstAccountId) {
+        const histRes = await fetchAntigravityHistory(board, {
+          accountId: firstAccountId,
+          window: options.historyWindow ?? '5h',
+          range: options.historyRange ?? (options.historyWindow === '7d' ? '7d' : '24h'),
+          force: options.force,
+        });
+        if (histRes.ok) {
+          projectedHist = projectPanelHistory(histRes.data);
+          hrev = computeHistoryRev(projectedHist);
+        }
+      }
+
+      return {
+        boardId: board.id,
+        boardName: board.name,
+        boardUrl: board.url,
+        showAis: board.showAis,
+        enabled: board.enabled,
+        snapshot: projectedSnap,
+        history: projectedHist,
+        ...(hrev ? { hrev } : {}),
+        error: null,
+        errorCode: null,
+        fetchedAtMs: snapRes.fetchedAtMs,
+      };
+    }),
+  );
+
+  const primary = entries[0]!;
+  const fetchedAtMs = Math.max(...entries.map((e) => e.fetchedAtMs), Date.now());
+  const generatedAtMs = Math.max(...entries.map((e) => e.snapshot?.generated_at_ms ?? 0), 0);
+
+  const rev = crypto.createHash('sha256').update(JSON.stringify({
+    config: publicConfig,
+    boards: entries.map((e) => ({
+      boardId: e.boardId,
+      boardName: e.boardName,
+      boardUrl: e.boardUrl,
+      showAis: e.showAis,
+      enabled: e.enabled,
+      snapshot: e.snapshot ? { ...e.snapshot, generated_at_ms: 0 } : null,
+      hrev: e.hrev ?? '',
+      error: e.error,
+      errorCode: e.errorCode,
+    })),
+  })).digest('hex').slice(0, 12);
+
+  const clientRev = options.clientRev?.trim() ?? '';
+  if (clientRev && clientRev === rev && !entries.some((e) => e.error)) {
+    return {
+      ok: true,
+      unchanged: true,
+      rev,
+      generatedAtMs,
+      fetchedAtMs,
+    };
+  }
+
+  return {
+    ok: true,
+    rev,
+    ...(primary.hrev ? { hrev: primary.hrev } : {}),
+    config: publicConfig,
+    snapshot: primary.snapshot,
+    history: primary.history ?? null,
+    boards: entries,
+    error: entries.every((e) => e.error) ? primary.error : null,
+    errorCode: entries.every((e) => e.error) ? primary.errorCode : null,
+    fetchedAtMs,
+  };
+};
 
 export const buildPanelState = async (
   cfg: PoolQuotaConfig,
@@ -244,8 +372,26 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       const historyRange = parsedUrl.searchParams.get('range') || (historyWindow === '7d' ? '7d' : '24h');
       const clientRev = parsedUrl.searchParams.get('rev');
       const clientHrev = parsedUrl.searchParams.get('hrev');
+      const boardsParam = parsedUrl.searchParams.get('boards');
       const boardId = parsedUrl.searchParams.get('board');
       const cfg = getConfig();
+
+      if (boardsParam !== null) {
+        const boardIds = boardsParam.trim() === '' || boardsParam.trim().toLowerCase() === 'all'
+          ? null
+          : boardsParam.split(',').map((s) => s.trim()).filter(Boolean);
+        const state = await buildMultiBoardPanelState(cfg, {
+          boardIds,
+          force: refresh,
+          fresh: refresh,
+          historyWindow,
+          historyRange,
+          clientRev,
+        });
+        sendJson(res, 200, state);
+        return;
+      }
+
       const state = await buildPanelState(cfg, {
         boardId,
         force: refresh,

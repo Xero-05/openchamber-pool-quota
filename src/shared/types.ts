@@ -366,6 +366,20 @@ export interface PanelStateUnchangedResponse {
   fetchedAtMs: number;
 }
 
+export interface PanelBoardStateEntry {
+  boardId: string;
+  boardName: string;
+  boardUrl: string;
+  showAis: boolean;
+  enabled: boolean;
+  snapshot: PanelBoardSnapshot | null;
+  history?: PanelAntigravityHistoryResponse | null;
+  hrev?: string;
+  error: string | null;
+  errorCode: 'unauthorized' | 'unreachable' | 'http' | 'invalid' | null;
+  fetchedAtMs: number;
+}
+
 export interface PanelStateDataResponse {
   ok?: true;
   unchanged?: false;
@@ -375,6 +389,7 @@ export interface PanelStateDataResponse {
   config: PublicPoolQuotaConfig;
   snapshot: PanelBoardSnapshot | null;
   history?: PanelAntigravityHistoryResponse | null;
+  boards?: PanelBoardStateEntry[];
   error: string | null;
   errorCode: 'unauthorized' | 'unreachable' | 'http' | 'invalid' | null;
   fetchedAtMs: number;

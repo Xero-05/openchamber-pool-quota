@@ -31,6 +31,7 @@ import type {
   PanelAntigravityHistoryResponse,
   PanelAntigravityWindow,
   PanelBoardSnapshot,
+  PanelBoardStateEntry,
   PanelHistoryResponse,
   PanelHistorySeries,
   PanelStateDataResponse,
@@ -283,6 +284,9 @@ let currentRev: string | null = null;
 let lastFetchedAtMs = 0;
 let settingsExpanded = false;
 let aisFullExpanded = false;
+let boardDropdownOpen = false;
+// null means "all configured boards visible" (default); Set<string> means explicit checked subset.
+let visibleBoardIds: Set<string> | null = null;
 let editingBoardId: string | '__new__' | null = null;
 let draftName = '';
 let draftUrl = 'http://127.0.0.1:18380';
@@ -290,7 +294,6 @@ let draftPasscode = '';
 let draftShowAis = true;
 let draftEnabled = true;
 let draftDirty = false;
-let switchingBoard = false;
 let settingsFeedback: { tone: 'success' | 'error' | 'info'; text: string } | null = null;
 let activeScrubCount = 0;
 
@@ -313,6 +316,40 @@ const getBoardsList = (): PublicPoolBoardConfig[] => {
 const getActiveBoardId = (): string => (
   currentState?.config.activeBoardId || getBoardsList()[0]?.id || 'default'
 );
+
+const getCheckedBoardIds = (): string[] => {
+  const all = getBoardsList();
+  if (all.length === 0) return [];
+  if (visibleBoardIds === null) return all.map((b) => b.id);
+  const valid = all.filter((b) => visibleBoardIds!.has(b.id)).map((b) => b.id);
+  return valid;
+};
+
+const getBoardEntriesToDisplay = (): PanelBoardStateEntry[] => {
+  if (!currentState) return [];
+  const checked = new Set(getCheckedBoardIds());
+  if (Array.isArray(currentState.boards) && currentState.boards.length > 0) {
+    return currentState.boards.filter((e) => checked.size === 0 ? false : checked.has(e.boardId));
+  }
+  const activeId = getActiveBoardId();
+  if (checked.size > 0 && !checked.has(activeId)) return [];
+  const activeB = getBoardsList().find((b) => b.id === activeId);
+  return [
+    {
+      boardId: activeId,
+      boardName: activeB?.name || urlHostLabel(currentState.config.url),
+      boardUrl: currentState.config.url,
+      showAis: currentState.config.showAis,
+      enabled: activeB?.enabled ?? true,
+      snapshot: currentState.snapshot,
+      history: currentState.history ?? null,
+      hrev: currentState.hrev,
+      error: currentState.error,
+      errorCode: currentState.errorCode,
+      fetchedAtMs: currentState.fetchedAtMs,
+    },
+  ];
+};
 
 const syncDraftFromBoard = (board: PublicPoolBoardConfig | null): void => {
   if (!board) {
@@ -355,11 +392,15 @@ let autoRefreshTimer: number | null = null;
 let visibilityTracker: PanelVisibilityTracker | null = null;
 const popTip: PopTipController = createPopTipController();
 
-const getAccountWindow = (accountId: string): HistoryWindowKind => (
-  accountHistoryWindow.get(accountId) ?? '5h'
+const scopedAccountKey = (boardId: string, accountId: string): string => `${boardId}::${accountId}`;
+
+const getAccountWindow = (boardId: string, accountId: string): HistoryWindowKind => (
+  accountHistoryWindow.get(scopedAccountKey(boardId, accountId)) ?? '5h'
 );
 
-const historyKey = (accountId: string, win: HistoryWindowKind): string => `${accountId}|${win}`;
+const historyKey = (boardId: string, accountId: string, win: HistoryWindowKind): string => (
+  `${boardId}|${accountId}|${win}`
+);
 
 const disposeList = (list: Array<() => void>): void => {
   for (const fn of list) {
@@ -388,6 +429,23 @@ document.addEventListener('pointerdown', (e) => {
   } else {
     popTip.hide();
   }
+  if (boardDropdownOpen && !target?.closest('.pq-board-dropdown-wrap')) {
+    boardDropdownOpen = false;
+    const menu = root.querySelector<HTMLElement>('.pq-board-menu');
+    const trig = root.querySelector<HTMLElement>('.pq-board-trigger');
+    if (menu) menu.hidden = true;
+    if (trig) trig.setAttribute('aria-expanded', 'false');
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && boardDropdownOpen) {
+    boardDropdownOpen = false;
+    const menu = root.querySelector<HTMLElement>('.pq-board-menu');
+    const trig = root.querySelector<HTMLElement>('.pq-board-trigger');
+    if (menu) menu.hidden = true;
+    if (trig) trig.setAttribute('aria-expanded', 'false');
+  }
 });
 
 // ---------- Persistent UI Preferences (host.storage) ----------
@@ -397,11 +455,18 @@ const loadUiPrefs = async (): Promise<void> => {
     const saved = await host.storage.get(STORAGE_UI_PREFS_KEY);
     if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
       const record = saved as Record<string, unknown>;
+      let changed = false;
       if (typeof record.aisFullExpanded === 'boolean' && record.aisFullExpanded !== aisFullExpanded) {
         aisFullExpanded = record.aisFullExpanded;
-        if (currentState?.snapshot) {
-          render();
-        }
+        changed = true;
+      }
+      if (Array.isArray(record.visibleBoardIds)) {
+        const ids = record.visibleBoardIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        visibleBoardIds = ids.length > 0 ? new Set(ids) : null;
+        changed = true;
+      }
+      if (changed && currentState) {
+        render();
       }
     }
   } catch {
@@ -412,6 +477,7 @@ const loadUiPrefs = async (): Promise<void> => {
 const persistUiPrefs = (): void => {
   void host.storage.set(STORAGE_UI_PREFS_KEY, {
     aisFullExpanded,
+    visibleBoardIds: visibleBoardIds === null ? null : Array.from(visibleBoardIds),
   }).catch(() => {
     // ignore storage errors
   });
@@ -487,13 +553,14 @@ const callService = async <T>(
 };
 
 const cacheHistory = (
+  boardId: string,
   data: PanelAntigravityHistoryResponse | null | undefined,
   hrev?: string,
   fetchedAtMs: number = Date.now(),
 ): void => {
   if (!data || !data.account_id) return;
   const win: HistoryWindowKind = data.window === '7d' ? '7d' : '5h';
-  const key = historyKey(data.account_id, win);
+  const key = historyKey(boardId, data.account_id, win);
   const prev = historyCache.get(key);
   historyCache.set(key, {
     data,
@@ -503,12 +570,15 @@ const cacheHistory = (
 };
 
 const syncCachedHistoriesFromSnapshot = (
+  boardId: string,
   snapshot: PanelBoardSnapshot | null | undefined,
   fetchedAtMs: number,
   skipKey?: string,
 ): void => {
   if (!snapshot) return;
+  const prefix = `${boardId}|`;
   for (const [key, entry] of historyCache.entries()) {
+    if (!key.startsWith(prefix)) continue;
     if (skipKey && key === skipKey) continue;
     const synced = syncHistoryEstimatedPointsFromSnapshot(entry.data, snapshot, fetchedAtMs);
     if (synced !== entry.data) {
@@ -1090,11 +1160,12 @@ const swapChartBodyNode = (chartBody: HTMLElement, nextNode: HTMLElement): void 
 
 const mountChartContent = (
   chartBody: HTMLElement,
+  boardId: string,
   acct: PanelAntigravityAccount,
   win: HistoryWindowKind,
   forceFetch = false,
 ): void => {
-  const key = historyKey(acct.id, win);
+  const key = historyKey(boardId, acct.id, win);
   const cached = historyCache.get(key);
   const now = Date.now();
 
@@ -1114,7 +1185,7 @@ const mountChartContent = (
 
   void callService<PanelHistoryResponse>('GET', '/panel/history', {
     query: {
-      board: getActiveBoardId(),
+      board: boardId,
       account: acct.id,
       window: win,
       range: win === '7d' ? '7d' : '24h',
@@ -1125,22 +1196,23 @@ const mountChartContent = (
     .then((res) => {
       if ('unchanged' in res && res.unchanged === true) {
         if (!cached) return;
-        const synced = currentState?.snapshot
-          ? syncHistoryEstimatedPointsFromSnapshot(cached.data, currentState.snapshot)
+        const boardSnap = currentState?.boards?.find((b) => b.boardId === boardId)?.snapshot ?? currentState?.snapshot;
+        const synced = boardSnap
+          ? syncHistoryEstimatedPointsFromSnapshot(cached.data, boardSnap)
           : cached.data;
-        cacheHistory(synced, res.hrev || cached.hrev, Date.now());
-        if (!chartBody.isConnected || getAccountWindow(acct.id) !== win) return;
+        cacheHistory(boardId, synced, res.hrev || cached.hrev, Date.now());
+        if (!chartBody.isConnected || getAccountWindow(boardId, acct.id) !== win) return;
         swapChartBodyNode(chartBody, buildHistorySvg(synced, win, acct, activeChartClearers));
         return;
       }
-      cacheHistory(res, res.hrev, Date.now());
+      cacheHistory(boardId, res, res.hrev, Date.now());
       if (!chartBody.isConnected) return;
-      if (getAccountWindow(acct.id) !== win) return;
+      if (getAccountWindow(boardId, acct.id) !== win) return;
       swapChartBodyNode(chartBody, buildHistorySvg(res, win, acct, activeChartClearers));
     })
     .catch(() => {
       if (!chartBody.isConnected) return;
-      if (getAccountWindow(acct.id) !== win) return;
+      if (getAccountWindow(boardId, acct.id) !== win) return;
       if (!cached) {
         swapChartBodyNode(chartBody, el('div', 'pq-chart-empty', '历史趋势暂不可用'));
       }
@@ -1463,11 +1535,13 @@ const renderAgWindowIdleTile = (win: PanelAntigravityWindow): HTMLElement => {
 };
 
 const renderAgAccountBlock = (
+  boardId: string,
   acct: PanelAntigravityAccount,
   snapshotMs: number,
   disposers: Array<() => void>,
 ): HTMLElement => {
   const block = el('div', 'pq-acct-block');
+  const scopeId = scopedAccountKey(boardId, acct.id);
 
   // Account Identity Header
   const head = el('div', 'pq-acct-head');
@@ -1487,7 +1561,7 @@ const renderAgAccountBlock = (
       `缓存 ${formatPercent(h.cache_hit_rate)}`,
     );
     bindPopTip(cachePill, {
-      id: `ag-cache-${acct.id}`,
+      id: `ag-cache-${scopeId}`,
       title: '缓存效率',
       text: buildCacheTooltip({
         rate: h.cache_hit_rate,
@@ -1503,7 +1577,7 @@ const renderAgAccountBlock = (
   block.appendChild(head);
 
   // Recent 200m success rate capsule / micro-bar
-  const recentStrip = renderRecent200mStrip(acct.history, snapshotMs, acct.id);
+  const recentStrip = renderRecent200mStrip(acct.history, snapshotMs, scopeId);
   if (recentStrip) {
     block.appendChild(recentStrip);
   }
@@ -1521,7 +1595,7 @@ const renderAgAccountBlock = (
   if (activeWins.length > 0) {
     const activeList = el('div', 'pq-win-list');
     for (const w of activeWins) {
-      activeList.appendChild(renderAgWindowActive(w, acct.id));
+      activeList.appendChild(renderAgWindowActive(w, scopeId));
     }
     block.appendChild(activeList);
   }
@@ -1546,8 +1620,8 @@ const renderAgAccountBlock = (
 
     const tabsWrap = el('div', 'pq-chart-tabs');
     const chartBody = el('div', 'pq-chart-body');
-    chartBody.dataset.pqChartBody = acct.id;
-    const activeWin = getAccountWindow(acct.id);
+    chartBody.dataset.pqChartBody = scopeId;
+    const activeWin = getAccountWindow(boardId, acct.id);
 
     let tabsHandle: TabsHandle | null = null;
     tabsHandle = mountTabs(tabsWrap, {
@@ -1559,9 +1633,9 @@ const renderAgAccountBlock = (
       trackBackground: true,
       onChange: (next) => {
         if (next !== '5h' && next !== '7d') return;
-        accountHistoryWindow.set(acct.id, next);
+        accountHistoryWindow.set(scopeId, next);
         tabsHandle?.update({ activeId: next });
-        mountChartContent(chartBody, acct, next, false);
+        mountChartContent(chartBody, boardId, acct, next, false);
       },
     });
     disposers.push(() => tabsHandle?.dispose());
@@ -1571,13 +1645,17 @@ const renderAgAccountBlock = (
     chartBox.appendChild(chartBody);
     block.appendChild(chartBox);
 
-    mountChartContent(chartBody, acct, activeWin, false);
+    mountChartContent(chartBody, boardId, acct, activeWin, false);
   }
 
   return block;
 };
 
-const renderAgCard = (snapshot: PanelBoardSnapshot, disposers: Array<() => void>): HTMLElement => {
+const renderAgCard = (
+  boardId: string,
+  snapshot: PanelBoardSnapshot,
+  disposers: Array<() => void>,
+): HTMLElement => {
   const card = el('div', 'pq-card');
   const ag = snapshot.antigravity;
 
@@ -1605,7 +1683,7 @@ const renderAgCard = (snapshot: PanelBoardSnapshot, disposers: Array<() => void>
         `缓存 ${formatPercent(ag.summary.weighted_cache_hit_rate)}`,
       );
       bindPopTip(poolCachePill, {
-        id: 'ag-pool-cache',
+        id: `ag-pool-cache-${boardId}`,
         title: '号池缓存效率',
         text: buildCacheTooltip({
           prefix: '号池加权缓存命中率',
@@ -1636,7 +1714,7 @@ const renderAgCard = (snapshot: PanelBoardSnapshot, disposers: Array<() => void>
 
   const acctList = el('div', 'pq-acct-list');
   for (const acct of ag.accounts) {
-    acctList.appendChild(renderAgAccountBlock(acct, snapshot.generated_at_ms, disposers));
+    acctList.appendChild(renderAgAccountBlock(boardId, acct, snapshot.generated_at_ms, disposers));
   }
   card.appendChild(acctList);
 
@@ -2131,20 +2209,24 @@ const refreshLiveTimeElements = (fetchedAtMs: number): void => {
   popTip.reposition();
 };
 
-const refreshAdditionalAccountHistories = (snapshot: PanelBoardSnapshot, force: boolean): void => {
+const refreshAdditionalAccountHistories = (
+  boardId: string,
+  snapshot: PanelBoardSnapshot,
+  force: boolean,
+): void => {
   const accounts = snapshot.antigravity?.accounts ?? [];
   for (let i = 1; i < accounts.length; i += 1) {
     const acct = accounts[i]!;
     if (!acct.has_history) continue;
-    const win = getAccountWindow(acct.id);
-    const key = historyKey(acct.id, win);
+    const win = getAccountWindow(boardId, acct.id);
+    const key = historyKey(boardId, acct.id, win);
     const cached = historyCache.get(key);
     if (!force && cached && Date.now() - cached.fetchedAtMs < HISTORY_FRESH_MS) continue;
     if (historyInFlight.has(key)) continue;
     historyInFlight.add(key);
     void callService<PanelHistoryResponse>('GET', '/panel/history', {
       query: {
-        board: getActiveBoardId(),
+        board: boardId,
         account: acct.id,
         window: win,
         range: win === '7d' ? '7d' : '24h',
@@ -2153,19 +2235,20 @@ const refreshAdditionalAccountHistories = (snapshot: PanelBoardSnapshot, force: 
       },
     })
       .then((res) => {
+        const scopeId = scopedAccountKey(boardId, acct.id);
         if ('unchanged' in res && res.unchanged === true) {
           if (!cached) return;
           const synced = syncHistoryEstimatedPointsFromSnapshot(cached.data, snapshot);
-          cacheHistory(synced, res.hrev || cached.hrev, Date.now());
-          const body = document.querySelector<HTMLElement>(`[data-pq-chart-body="${CSS.escape(acct.id)}"]`);
-          if (body && getAccountWindow(acct.id) === win) {
+          cacheHistory(boardId, synced, res.hrev || cached.hrev, Date.now());
+          const body = document.querySelector<HTMLElement>(`[data-pq-chart-body="${CSS.escape(scopeId)}"]`);
+          if (body && getAccountWindow(boardId, acct.id) === win) {
             swapChartBodyNode(body, buildHistorySvg(synced, win, acct, activeChartClearers));
           }
           return;
         }
-        cacheHistory(res, res.hrev, Date.now());
-        const body = document.querySelector<HTMLElement>(`[data-pq-chart-body="${CSS.escape(acct.id)}"]`);
-        if (body && getAccountWindow(acct.id) === win) {
+        cacheHistory(boardId, res, res.hrev, Date.now());
+        const body = document.querySelector<HTMLElement>(`[data-pq-chart-body="${CSS.escape(scopeId)}"]`);
+        if (body && getAccountWindow(boardId, acct.id) === win) {
           swapChartBodyNode(body, buildHistorySvg(res, win, acct, activeChartClearers));
         }
       })
@@ -2188,21 +2271,16 @@ const loadState = async (force = false, silent = false): Promise<void> => {
     refreshBtnHandle?.update({ loading: true });
   }
 
-  const primaryAccountId = currentState?.snapshot?.antigravity?.accounts?.[0]?.id;
-  const primaryWin: HistoryWindowKind = primaryAccountId ? getAccountWindow(primaryAccountId) : '5h';
-  const primaryHistKey = primaryAccountId ? historyKey(primaryAccountId, primaryWin) : null;
-  const cachedPrimaryHist = primaryHistKey ? historyCache.get(primaryHistKey) : undefined;
-  const canNegotiateDelta = Boolean(currentState?.snapshot && !currentState.error && currentRev);
+  const canNegotiateDelta = Boolean(currentState && !currentState.error && currentRev);
 
   try {
     const state = await callService<PanelStateResponse>('GET', '/panel/state', {
       query: {
-        ...(currentState?.config.activeBoardId ? { board: currentState.config.activeBoardId } : {}),
+        boards: 'all',
         ...(force ? { refresh: '1', force: '1' } : {}),
-        window: primaryWin,
-        range: primaryWin === '7d' ? '7d' : '24h',
+        window: '5h',
+        range: '24h',
         ...(canNegotiateDelta && currentRev ? { rev: currentRev } : {}),
-        ...(canNegotiateDelta && cachedPrimaryHist?.hrev ? { hrev: cachedPrimaryHist.hrev } : {}),
       },
     });
 
@@ -2215,55 +2293,50 @@ const loadState = async (force = false, silent = false): Promise<void> => {
           currentState.snapshot.generated_at_ms = state.generatedAtMs;
         }
       }
-      if (cachedPrimaryHist && primaryHistKey) {
-        historyCache.set(primaryHistKey, {
-          data: cachedPrimaryHist.data,
-          hrev: state.hrev || cachedPrimaryHist.hrev,
-          fetchedAtMs: lastFetchedAtMs,
-        });
-      }
       refreshLiveTimeElements(lastFetchedAtMs);
-      if (currentState?.snapshot) {
-        refreshAdditionalAccountHistories(currentState.snapshot, force);
+      for (const entry of getBoardEntriesToDisplay()) {
+        if (entry.snapshot) {
+          refreshAdditionalAccountHistories(entry.boardId, entry.snapshot, force);
+        }
       }
       return;
     }
 
     const fetchedAtMs = state.fetchedAtMs || Date.now();
-    if (state.error) {
-      currentRev = null;
-    } else {
-      currentRev = state.rev ?? null;
+    currentRev = state.error ? null : (state.rev ?? null);
+    if (!state.error) {
       lastFetchedAtMs = fetchedAtMs;
     }
 
-    if (state.historyUnchanged && state.snapshot) {
-      syncCachedHistoriesFromSnapshot(state.snapshot, fetchedAtMs);
-      const nextPrimaryId = state.snapshot.antigravity?.accounts?.[0]?.id;
-      const nextPrimaryWin: HistoryWindowKind = nextPrimaryId ? getAccountWindow(nextPrimaryId) : primaryWin;
-      const nextPrimaryKey = nextPrimaryId ? historyKey(nextPrimaryId, nextPrimaryWin) : primaryHistKey;
-      const updatedPrimary = nextPrimaryKey ? historyCache.get(nextPrimaryKey) : undefined;
-      if (updatedPrimary && nextPrimaryKey) {
-        historyCache.set(nextPrimaryKey, {
-          data: updatedPrimary.data,
-          hrev: state.hrev || updatedPrimary.hrev,
-          fetchedAtMs,
-        });
-      }
-      currentState = {
-        ...state,
-        history: updatedPrimary?.data ?? currentState?.history ?? null,
-      };
-    } else {
-      currentState = state;
-      const receivedHistKey = state.history?.account_id
-        ? historyKey(state.history.account_id, state.history.window === '7d' ? '7d' : '5h')
+    currentState = state;
+
+    const boardEntries = Array.isArray(state.boards) && state.boards.length > 0
+      ? state.boards
+      : (state.snapshot
+        ? [{
+            boardId: state.config.activeBoardId || 'default',
+            boardName: urlHostLabel(state.config.url),
+            boardUrl: state.config.url,
+            showAis: state.config.showAis,
+            enabled: true,
+            snapshot: state.snapshot,
+            history: state.history ?? null,
+            hrev: state.hrev,
+            error: state.error,
+            errorCode: state.errorCode,
+            fetchedAtMs,
+          }]
+        : []);
+
+    for (const entry of boardEntries) {
+      const receivedHistKey = entry.history?.account_id
+        ? historyKey(entry.boardId, entry.history.account_id, entry.history.window === '7d' ? '7d' : '5h')
         : undefined;
-      if (state.history) {
-        cacheHistory(state.history, state.hrev, fetchedAtMs);
+      if (entry.history) {
+        cacheHistory(entry.boardId, entry.history, entry.hrev, entry.fetchedAtMs || fetchedAtMs);
       }
-      if (state.snapshot) {
-        syncCachedHistoriesFromSnapshot(state.snapshot, fetchedAtMs, receivedHistKey);
+      if (entry.snapshot) {
+        syncCachedHistoriesFromSnapshot(entry.boardId, entry.snapshot, entry.fetchedAtMs || fetchedAtMs, receivedHistKey);
       }
     }
 
@@ -2283,8 +2356,10 @@ const loadState = async (force = false, silent = false): Promise<void> => {
       settingsExpanded = true;
     }
     render();
-    if (state.snapshot) {
-      refreshAdditionalAccountHistories(state.snapshot, force);
+    for (const entry of getBoardEntriesToDisplay()) {
+      if (entry.snapshot) {
+        refreshAdditionalAccountHistories(entry.boardId, entry.snapshot, force);
+      }
     }
   } catch (err) {
     currentRev = null;
@@ -2307,35 +2382,45 @@ const loadState = async (force = false, silent = false): Promise<void> => {
   }
 };
 
+const toggleBoardVisible = (boardId: string, checked: boolean): void => {
+  const allIds = getBoardsList().map((b) => b.id);
+  const nextSet = new Set<string>(visibleBoardIds === null ? allIds : Array.from(visibleBoardIds));
+  if (checked) {
+    nextSet.add(boardId);
+  } else {
+    nextSet.delete(boardId);
+  }
+  visibleBoardIds = nextSet.size >= allIds.length && allIds.every((id) => nextSet.has(id))
+    ? null
+    : nextSet;
+  persistUiPrefs();
+  render();
+};
+
+const selectAllVisibleBoards = (): void => {
+  visibleBoardIds = null;
+  persistUiPrefs();
+  render();
+};
+
 const toggleShowAis = async (next: boolean): Promise<void> => {
   if (savingShowAis) return;
   savingShowAis = true;
-  const prev = currentState?.config.showAis ?? true;
+  const targetBoardId = (editingBoardId && editingBoardId !== '__new__') ? editingBoardId : getActiveBoardId();
   showAisSwitchHandle?.update({ checked: next, disabled: true });
-  if (currentState) {
-    currentState = { ...currentState, config: { ...currentState.config, showAis: next } };
-    render();
-  }
   try {
-    const updated = await callService<PanelStateDataResponse>('POST', '/panel/config', {
-      body: { boardId: getActiveBoardId(), showAis: next },
+    await callService<PanelStateDataResponse>('POST', '/panel/config', {
+      body: { boardId: targetBoardId, showAis: next },
     });
-    currentState = updated;
-    currentRev = updated.error ? null : (updated.rev ?? null);
-    if (!updated.error) {
-      lastFetchedAtMs = updated.fetchedAtMs || Date.now();
-    }
-    cacheHistory(updated.history, updated.hrev, updated.fetchedAtMs || Date.now());
+    currentRev = null;
     void host.toast({
       kind: 'success',
       message: next
         ? '已开启 AIStudio 号池显示（Usage 与顶栏刷新后同步）'
         : '已隐藏 AIStudio 号池（Usage 与顶栏刷新后同步）',
     });
+    await loadState(false, false);
   } catch (err) {
-    if (currentState) {
-      currentState = { ...currentState, config: { ...currentState.config, showAis: prev } };
-    }
     void host.toast({
       kind: 'error',
       message: err instanceof Error ? err.message : '切换失败',
@@ -2355,21 +2440,17 @@ const toggleCompactQuota = async (next: boolean): Promise<void> => {
     currentState = { ...currentState, config: { ...currentState.config, compactQuota: next } };
   }
   try {
-    const updated = await callService<PanelStateDataResponse>('POST', '/panel/config', {
+    await callService<PanelStateDataResponse>('POST', '/panel/config', {
       body: { compactQuota: next },
     });
-    currentState = updated;
-    currentRev = updated.error ? null : (updated.rev ?? null);
-    if (!updated.error) {
-      lastFetchedAtMs = updated.fetchedAtMs || Date.now();
-    }
-    cacheHistory(updated.history, updated.hrev, updated.fetchedAtMs || Date.now());
+    currentRev = null;
     void host.toast({
       kind: 'success',
       message: next
         ? '已开启紧凑配额文案（适配手机端，Usage 刷新后同步）'
         : '已切换为详细配额文案（Usage 刷新后同步）',
     });
+    await loadState(false, true);
   } catch (err) {
     if (currentState) {
       currentState = { ...currentState, config: { ...currentState.config, compactQuota: prev } };
@@ -2384,58 +2465,27 @@ const toggleCompactQuota = async (next: boolean): Promise<void> => {
   }
 };
 
-const selectBoard = async (boardId: string): Promise<void> => {
-  if (switchingBoard || boardId === getActiveBoardId()) return;
-  switchingBoard = true;
-  currentRev = null;
-  historyCache.clear();
-  editingBoardId = null;
-  settingsFeedback = null;
-  draftDirty = false;
-  refreshBtnHandle?.update({ loading: true });
-  try {
-    const updated = await callService<PanelStateDataResponse>('POST', '/panel/boards/select', {
-      body: { id: boardId },
-    });
-    currentState = updated;
-    currentRev = updated.error ? null : (updated.rev ?? null);
-    if (!updated.error) {
-      lastFetchedAtMs = updated.fetchedAtMs || Date.now();
-    }
-    cacheHistory(updated.history, updated.hrev, updated.fetchedAtMs || Date.now());
-    const nextB = (updated.config.boards ?? []).find((b) => b.id === updated.config.activeBoardId) ?? null;
-    syncDraftFromBoard(nextB);
-    resetAutoRefreshTimer();
-    render();
-    if (updated.snapshot) {
-      refreshAdditionalAccountHistories(updated.snapshot, false);
-    }
-  } catch (err) {
-    void host.toast({ kind: 'error', message: err instanceof Error ? err.message : '切换看板失败' });
-  } finally {
-    switchingBoard = false;
-    refreshBtnHandle?.update({ loading: false });
-  }
-};
-
 const removeBoard = async (boardId: string, boardName: string): Promise<void> => {
   if (saving) return;
   saving = true;
   settingsFeedback = { tone: 'info', text: `正在删除看板 ${boardName}...` };
   if (settingsCardEl) renderSettingsCardContent(settingsCardEl);
   try {
-    const updated = await callService<PanelStateDataResponse>('POST', '/panel/boards/delete', {
+    await callService<PanelStateDataResponse>('POST', '/panel/boards/delete', {
       body: { id: boardId },
     });
-    currentState = updated;
-    currentRev = updated.error ? null : (updated.rev ?? null);
+    if (visibleBoardIds) {
+      visibleBoardIds.delete(boardId);
+      if (visibleBoardIds.size === 0) visibleBoardIds = null;
+      persistUiPrefs();
+    }
+    currentRev = null;
     historyCache.clear();
     editingBoardId = null;
-    const nextB = (updated.config.boards ?? []).find((b) => b.id === updated.config.activeBoardId) ?? null;
-    syncDraftFromBoard(nextB);
+    draftDirty = false;
     settingsFeedback = { tone: 'success', text: `已删除看板 ${boardName}` };
     void host.toast({ kind: 'success', message: `已删除看板 ${boardName}` });
-    render();
+    await loadState(false, false);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '删除失败';
     settingsFeedback = { tone: 'error', text: msg };
@@ -2471,17 +2521,15 @@ const testAndSaveBoard = async (clearPasscode = false): Promise<void> => {
       void host.toast({ kind: 'error', message: res.message || '连接测试失败' });
       return;
     }
+    if (res.boardId && visibleBoardIds !== null) {
+      visibleBoardIds.add(res.boardId);
+      persistUiPrefs();
+    }
     draftPasscode = '';
     draftDirty = false;
     editingBoardId = null;
     currentRev = null;
     historyCache.clear();
-    if (currentState && res.boardId) {
-      currentState = {
-        ...currentState,
-        config: { ...currentState.config, activeBoardId: res.boardId },
-      };
-    }
     settingsFeedback = { tone: 'success', text: res.summary || '连接成功并已保存' };
     void host.toast({ kind: 'success', message: res.summary || '看板配置已保存' });
     resetAutoRefreshTimer();
@@ -2515,6 +2563,11 @@ const render = (): void => {
   activeScrubCount = 0;
 
   const wrap = el('div', 'pq-wrap');
+  const boards = getBoardsList();
+  const checkedIds = getCheckedBoardIds();
+  const checkedSet = new Set(checkedIds);
+  const displayedEntries = getBoardEntriesToDisplay();
+  const showSingleBoardHeaderDots = boards.length <= 1 && currentState?.snapshot;
   const showAis = currentState?.config.showAis ?? true;
 
   // Compact Top Header Bar (golden first screen immediately below!)
@@ -2527,7 +2580,7 @@ const render = (): void => {
     const spin = mountSpinner(spinRoot, { size: 'sm' });
     nextDisposers.push(() => spin.dispose());
     brand.appendChild(spinRoot);
-  } else if (currentState?.snapshot) {
+  } else if (showSingleBoardHeaderDots && currentState?.snapshot) {
     const dots = el('div', 'pq-pool-dots');
     const ag = currentState.snapshot.antigravity;
     const ais = currentState.snapshot.aistudio;
@@ -2566,7 +2619,7 @@ const render = (): void => {
   nextDisposers.push(() => nextRefreshBtn.dispose());
   actions.appendChild(refreshRoot);
 
-  if (currentState?.config.url) {
+  if (boards.length <= 1 && currentState?.config.url) {
     const openRoot = el('div');
     const openBtn = mountButton(openRoot, {
       label: '看板',
@@ -2584,8 +2637,8 @@ const render = (): void => {
 
   const nextGearBtn = el('button', 'pq-icon-btn');
   nextGearBtn.type = 'button';
-  nextGearBtn.title = '连接与显示设置';
-  nextGearBtn.setAttribute('aria-label', '连接与显示设置');
+  nextGearBtn.title = '连接与看板管理';
+  nextGearBtn.setAttribute('aria-label', '连接与看板管理');
   nextGearBtn.setAttribute('aria-expanded', String(settingsExpanded));
   nextGearBtn.appendChild(createGearIcon());
   nextGearBtn.addEventListener('click', () => {
@@ -2605,26 +2658,95 @@ const render = (): void => {
   header.appendChild(actions);
   wrap.appendChild(header);
 
-  // Multi-Board Switcher Bar (switch across configured domains or click + to add a new one)
-  const boards = getBoardsList();
+  // Multi-Select Board Visibility Dropdown + Quick Add
   if (boards.length > 0) {
-    const activeId = getActiveBoardId();
-    const boardBar = el('div', 'pq-board-bar');
-    for (const b of boards) {
-      const pill = el(
-        'button',
-        `pq-board-pill${b.id === activeId ? ' is-active' : ''}${!b.enabled ? ' is-dim' : ''}`,
-        b.name,
-      );
-      pill.type = 'button';
-      pill.title = `${b.name} (${b.url})${b.enabled ? '' : ' · 未纳入总卡'}`;
-      pill.addEventListener('click', () => void selectBoard(b.id));
-      boardBar.appendChild(pill);
+    const filterRow = el('div', 'pq-board-filter-row');
+    const ddWrap = el('div', 'pq-board-dropdown-wrap');
+
+    const allChecked = checkedIds.length === boards.length;
+    const checkedNames = boards.filter((b) => checkedSet.has(b.id)).map((b) => b.name);
+    const triggerText = checkedIds.length === 0
+      ? '显示看板：未选择'
+      : allChecked
+        ? `显示看板：全部 (${boards.length}/${boards.length})`
+        : `显示看板：${checkedNames.join(' + ')} (${checkedIds.length}/${boards.length})`;
+
+    const triggerBtn = el('button', 'pq-board-trigger');
+    triggerBtn.type = 'button';
+    triggerBtn.setAttribute('aria-expanded', String(boardDropdownOpen));
+    triggerBtn.appendChild(el('span', 'pq-board-trigger-label', triggerText));
+    const ddChevron = el('span', `pq-chevron${boardDropdownOpen ? ' is-open' : ''}`, '▾');
+    triggerBtn.appendChild(ddChevron);
+
+    const menu = el('div', 'pq-board-menu');
+    menu.hidden = !boardDropdownOpen;
+
+    triggerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      boardDropdownOpen = !boardDropdownOpen;
+      menu.hidden = !boardDropdownOpen;
+      triggerBtn.setAttribute('aria-expanded', String(boardDropdownOpen));
+      ddChevron.classList.toggle('is-open', boardDropdownOpen);
+    });
+
+    const menuHead = el('div', 'pq-board-menu-head');
+    menuHead.appendChild(el('span', '', '勾选要同时展示的看板'));
+    if (!allChecked) {
+      const selAllBtn = el('button', 'pq-mini-btn', '全选');
+      selAllBtn.type = 'button';
+      selAllBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectAllVisibleBoards();
+      });
+      menuHead.appendChild(selAllBtn);
     }
+    menu.appendChild(menuHead);
+
+    const stateByBoardId = new Map<string, PanelBoardStateEntry>();
+    for (const entry of currentState?.boards ?? []) {
+      stateByBoardId.set(entry.boardId, entry);
+    }
+
+    for (const b of boards) {
+      const row = el('label', 'pq-board-check-row');
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = checkedSet.has(b.id);
+      chk.addEventListener('change', () => {
+        toggleBoardVisible(b.id, chk.checked);
+      });
+      row.appendChild(chk);
+
+      const textCol = el('div', 'pq-board-check-text');
+      const nameRow = el('div', 'pq-board-check-name');
+      const entry = stateByBoardId.get(b.id);
+      const dotCls = !entry
+        ? ''
+        : entry.error || !entry.snapshot?.antigravity?.online
+          ? 'is-err'
+          : 'is-ok';
+      if (dotCls) {
+        const dotWrap = el('span', `pq-dot-chip ${dotCls}`);
+        dotWrap.style.padding = '0 4px';
+        dotWrap.appendChild(el('span', 'pq-dot'));
+        nameRow.appendChild(dotWrap);
+      }
+      nameRow.appendChild(document.createTextNode(b.name));
+      textCol.appendChild(nameRow);
+      textCol.appendChild(el('div', 'pq-board-check-host pq-mono', urlHostLabel(b.url)));
+      row.appendChild(textCol);
+      menu.appendChild(row);
+    }
+
+    ddWrap.appendChild(triggerBtn);
+    ddWrap.appendChild(menu);
+    filterRow.appendChild(ddWrap);
+
     const quickAdd = el('button', 'pq-board-add', '+ 添加');
     quickAdd.type = 'button';
     quickAdd.title = '添加新的 Pool Status Board 域名';
     quickAdd.addEventListener('click', () => {
+      boardDropdownOpen = false;
       settingsExpanded = true;
       editingBoardId = '__new__';
       settingsFeedback = null;
@@ -2638,12 +2760,12 @@ const render = (): void => {
         });
       }
     });
-    boardBar.appendChild(quickAdd);
-    wrap.appendChild(boardBar);
+    filterRow.appendChild(quickAdd);
+    wrap.appendChild(filterRow);
   }
 
-  // Error banner (when needed)
-  if (currentState?.error) {
+  // Global transport error banner (when service itself failed)
+  if (currentState?.error && (!currentState.boards || currentState.boards.length === 0)) {
     const errRoot = el('div');
     const errBanner = mountBanner(errRoot, {
       tone: currentState.errorCode === 'unauthorized' ? 'warning' : 'error',
@@ -2654,18 +2776,84 @@ const render = (): void => {
     wrap.appendChild(errRoot);
   }
 
-  // Primary Quota Pool Cards — First-screen center stage!
-  if (currentState?.snapshot) {
-    wrap.appendChild(renderAgCard(currentState.snapshot, nextDisposers));
+  // Stacked Simultaneous Board Views for all checked boards!
+  if (displayedEntries.length > 0) {
+    const showSectionHeaders = boards.length > 1;
+    for (const entry of displayedEntries) {
+      const section = el('div', 'pq-board-section');
 
-    if (showAis) {
-      wrap.appendChild(renderAisCard(currentState.snapshot, nextDisposers));
+      if (showSectionHeaders) {
+        const secHead = el('div', 'pq-board-sec-head');
+        const secLeft = el('div', 'pq-board-sec-left');
+        secLeft.appendChild(el('span', 'pq-board-sec-name', entry.boardName));
+
+        if (entry.snapshot) {
+          const dots = el('div', 'pq-pool-dots');
+          const ag = entry.snapshot.antigravity;
+          const agCls = !ag.online ? 'is-err' : ag.status === 'degraded' ? 'is-warn' : 'is-ok';
+          const agChip = el('span', `pq-dot-chip ${agCls}`);
+          agChip.appendChild(el('span', 'pq-dot'));
+          agChip.appendChild(document.createTextNode('AG'));
+          dots.appendChild(agChip);
+
+          if (entry.showAis) {
+            const ais = entry.snapshot.aistudio;
+            const aisReady = ais.account_counts?.ready ?? 0;
+            const aisEnabled = ais.account_counts?.enabled ?? 0;
+            const aisCls = !ais.online ? 'is-err' : aisReady < aisEnabled ? 'is-warn' : 'is-ok';
+            const aisChip = el('span', `pq-dot-chip ${aisCls}`);
+            aisChip.appendChild(el('span', 'pq-dot'));
+            aisChip.appendChild(document.createTextNode('AIS'));
+            dots.appendChild(aisChip);
+          }
+          secLeft.appendChild(dots);
+        }
+
+        secHead.appendChild(secLeft);
+        if (entry.boardUrl) {
+          const openLink = el('button', 'pq-board-sec-link', '↗ 看板');
+          openLink.type = 'button';
+          openLink.title = entry.boardUrl;
+          openLink.addEventListener('click', () => void host.openUrl(entry.boardUrl));
+          secHead.appendChild(openLink);
+        }
+        section.appendChild(secHead);
+      }
+
+      if (entry.error) {
+        const errRoot = el('div');
+        const errBanner = mountBanner(errRoot, {
+          tone: entry.errorCode === 'unauthorized' ? 'warning' : 'error',
+          title: `${entry.boardName} · ${entry.errorCode === 'unauthorized' ? '需要访问口令' : '连接异常'}`,
+          body: entry.error,
+        });
+        nextDisposers.push(() => errBanner.dispose());
+        section.appendChild(errRoot);
+      }
+
+      if (entry.snapshot) {
+        section.appendChild(renderAgCard(entry.boardId, entry.snapshot, nextDisposers));
+        if (entry.showAis) {
+          section.appendChild(renderAisCard(entry.snapshot, nextDisposers));
+        }
+      }
+
+      wrap.appendChild(section);
     }
+  } else if (boards.length > 0 && checkedIds.length === 0) {
+    const emptyRoot = el('div');
+    const emptyHandle = mountEmpty(emptyRoot, {
+      title: '当前未勾选任何看板',
+      body: '请在上方「显示看板」下拉菜单中勾选至少一个看板，或点击显示全部。',
+      action: { label: '显示全部看板', onClick: () => selectAllVisibleBoards() },
+    });
+    nextDisposers.push(() => emptyHandle.dispose());
+    wrap.appendChild(emptyRoot);
   } else if (!loading && !currentState?.error) {
     const emptyRoot = el('div');
     const emptyHandle = mountEmpty(emptyRoot, {
       title: '尚未读取到号池数据',
-      body: '请在下方「连接与显示设置」中填写看板地址与访问口令后点击测试并保存。',
+      body: '请在下方「连接与看板管理」中填写看板地址与访问口令后点击测试并保存。',
       action: { label: '重试', onClick: () => void loadState(true, false) },
     });
     nextDisposers.push(() => emptyHandle.dispose());

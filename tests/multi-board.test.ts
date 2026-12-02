@@ -325,7 +325,28 @@ describe('multi-board config & views', () => {
     expect(selJson.config.activeBoardId).toBe('xero05');
     expect(selJson.snapshot.antigravity.accounts[0]!.windows[0]!.remaining_percent).toBe(74);
 
-    // 3. Independent per-board cache check
+    // 3. Multi-board simultaneous fetch (/panel/state?boards=all) + delta ?rev= check
+    const allRes = await fetch(`${svcUrl}/panel/state?boards=all`, {
+      headers: { Authorization: 'Bearer tok-test' },
+    });
+    expect(allRes.status).toBe(200);
+    const allJson = (await allRes.json()) as {
+      rev: string;
+      boards: Array<{ boardId: string; boardName: string; snapshot: { antigravity: { accounts: Array<{ windows: Array<{ remaining_percent: number }> }> } } }>;
+    };
+    expect(allJson.boards).toHaveLength(2);
+    expect(allJson.boards.map((b) => b.boardId)).toEqual(['indor', 'xero05']);
+    expect(allJson.boards[0]!.snapshot.antigravity.accounts[0]!.windows[0]!.remaining_percent).toBe(88);
+    expect(allJson.boards[1]!.snapshot.antigravity.accounts[0]!.windows[0]!.remaining_percent).toBe(74);
+
+    const deltaRes = await fetch(`${svcUrl}/panel/state?boards=all&rev=${encodeURIComponent(allJson.rev)}`, {
+      headers: { Authorization: 'Bearer tok-test' },
+    });
+    expect(deltaRes.status).toBe(200);
+    const deltaJson = (await deltaRes.json()) as { unchanged?: boolean };
+    expect(deltaJson.unchanged).toBe(true);
+
+    // 4. Independent per-board cache check
     const sA = await fetchBoardSnapshot(memCfg.boards![0]!);
     const sB = await fetchBoardSnapshot(memCfg.boards![1]!);
     expect(sA.ok && sB.ok).toBe(true);
