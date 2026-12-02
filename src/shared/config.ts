@@ -71,9 +71,10 @@ export const normalizeBoardUrl = (raw: string): string => {
   }
 };
 
-export const sharedConfigPath = (): string => (
-  path.join(os.homedir(), '.config', 'opencode', 'pool-quota.json')
-);
+export const sharedConfigPath = (env: NodeJS.ProcessEnv = process.env): string => {
+  const homeDir = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  return path.join(homeDir, '.config', 'opencode', 'pool-quota.json');
+};
 
 export const serviceDataConfigPath = (env: NodeJS.ProcessEnv = process.env): string | null => {
   const dir = env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
@@ -213,7 +214,7 @@ const syncLegacyFields = (
 };
 
 export const loadConfig = (env: NodeJS.ProcessEnv = process.env): PoolQuotaConfig => {
-  const sharedPath = sharedConfigPath();
+  const sharedPath = sharedConfigPath(env);
   const dataPath = serviceDataConfigPath(env);
 
   const shared = readJsonFileSafe(sharedPath);
@@ -326,7 +327,7 @@ const persistFullConfig = (
   env: NodeJS.ProcessEnv = process.env,
 ): PoolQuotaConfig => {
   const payload = `${JSON.stringify(next, null, 2)}\n`;
-  const targets = new Set<string>([sharedConfigPath()]);
+  const targets = new Set<string>([sharedConfigPath(env)]);
   const dataPath = serviceDataConfigPath(env);
   if (dataPath) targets.add(dataPath);
 

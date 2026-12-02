@@ -114,12 +114,16 @@ function loadConfig(pluginOptions) {
   const activeIdx = Math.max(0, boards.findIndex((b) => b.id === activeBoardId));
   const active = { ...boards[activeIdx] };
 
+  let explicitSingleUrlOverride = false;
   if (pluginOptions && typeof pluginOptions === "object") {
     if (typeof pluginOptions.url === "string" && pluginOptions.url.trim()) {
       active.url = normalizeUrl(pluginOptions.url);
+      explicitSingleUrlOverride = true;
     }
     if (typeof pluginOptions.passcode === "string" && pluginOptions.passcode.length > 0) {
       active.passcode = pluginOptions.passcode;
+    } else if (explicitSingleUrlOverride) {
+      active.passcode = "";
     }
     const optShowAis = parseBool(pluginOptions.showAis);
     if (optShowAis !== undefined) active.showAis = optShowAis;
@@ -127,6 +131,7 @@ function loadConfig(pluginOptions) {
 
   if (typeof process.env.POOL_QUOTA_URL === "string" && process.env.POOL_QUOTA_URL.trim()) {
     active.url = normalizeUrl(process.env.POOL_QUOTA_URL);
+    explicitSingleUrlOverride = true;
   }
   if (typeof process.env.POOL_QUOTA_PASSCODE === "string" && process.env.POOL_QUOTA_PASSCODE.length > 0) {
     active.passcode = process.env.POOL_QUOTA_PASSCODE;
@@ -135,12 +140,13 @@ function loadConfig(pluginOptions) {
   if (envShowAis !== undefined) active.showAis = envShowAis;
 
   boards[activeIdx] = active;
+  const finalBoards = explicitSingleUrlOverride ? [active] : boards;
   return {
     url: active.url,
     passcode: active.passcode,
     showAis: active.showAis,
     activeBoardId: active.id,
-    boards,
+    boards: finalBoards,
   };
 }
 

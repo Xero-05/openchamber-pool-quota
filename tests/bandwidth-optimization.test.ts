@@ -1037,12 +1037,12 @@ describe('upstream clients (?view=compact / ?view=tui, If-None-Match -> 304, leg
 });
 
 describe('manifest invariants & lossless panel CSS minification', () => {
-  it('keeps Work Status interval at 15000ms and version at 1.3.3', () => {
+  it('keeps Work Status interval at 15000ms and version at 1.4.1', () => {
     const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
       version: string;
       openchamber: { contributes: { statusSection: { source: { interval: number } } } };
     };
-    expect(pkg.version).toBe('1.3.3');
+    expect(pkg.version).toBe('1.4.1');
     expect(pkg.openchamber.contributes.statusSection.source.interval).toBe(15_000);
   });
 

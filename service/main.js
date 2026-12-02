@@ -262,7 +262,10 @@ var normalizeBoardUrl = (raw) => {
     throw new Error(err instanceof Error ? err.message : "Invalid board URL");
   }
 };
-var sharedConfigPath = () => path.join(os.homedir(), ".config", "opencode", "pool-quota.json");
+var sharedConfigPath = (env = process.env) => {
+  const homeDir = env.HOME?.trim() || env.USERPROFILE?.trim() || os.homedir();
+  return path.join(homeDir, ".config", "opencode", "pool-quota.json");
+};
 var serviceDataConfigPath = (env = process.env) => {
   const dir = env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
   return dir ? path.join(dir, "config.json") : null;
@@ -368,7 +371,7 @@ var syncLegacyFields = (boards, activeBoardId, compactQuota) => {
   };
 };
 var loadConfig = (env = process.env) => {
-  const sharedPath = sharedConfigPath();
+  const sharedPath = sharedConfigPath(env);
   const dataPath = serviceDataConfigPath(env);
   const shared = readJsonFileSafe(sharedPath);
   const service = dataPath && dataPath !== sharedPath ? readJsonFileSafe(dataPath) : null;
@@ -462,7 +465,7 @@ var writeFileSecure = (filePath, content) => {
 var persistFullConfig = (next, env = process.env) => {
   const payload = `${JSON.stringify(next, null, 2)}
 `;
-  const targets = new Set([sharedConfigPath()]);
+  const targets = new Set([sharedConfigPath(env)]);
   const dataPath = serviceDataConfigPath(env);
   if (dataPath)
     targets.add(dataPath);
