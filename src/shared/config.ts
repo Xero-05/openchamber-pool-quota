@@ -96,6 +96,7 @@ type RawConfigFile = Partial<{
   showAis: unknown;
   compactQuota: unknown;
   activeBoardId: unknown;
+  statusBoardFilter: unknown;
   boards: unknown;
 }>;
 
@@ -201,14 +202,19 @@ const syncLegacyFields = (
   boards: PoolBoardConfig[],
   activeBoardId: string,
   compactQuota: boolean,
+  statusBoardFilter?: string,
 ): PoolQuotaConfig => {
   const active = boards.find((b) => b.id === activeBoardId) ?? boards[0]!;
+  const normalizedFilter = statusBoardFilter && (statusBoardFilter === 'all' || boards.some((b) => b.id === statusBoardFilter))
+    ? statusBoardFilter
+    : 'all';
   return {
     url: active.url,
     passcode: active.passcode,
     showAis: active.showAis,
     compactQuota,
     activeBoardId: active.id,
+    statusBoardFilter: normalizedFilter,
     boards,
   };
 };
@@ -240,6 +246,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): PoolQuotaConfi
   let compactQuota = DEFAULT_CONFIG.compactQuota;
   let boards: PoolBoardConfig[] | null = null;
   let activeBoardId = DEFAULT_BOARD_ID;
+  let statusBoardFilter = 'all';
 
   for (const item of ordered) {
     if (typeof item.url === 'string' && item.url.trim()) {
@@ -266,6 +273,9 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): PoolQuotaConfi
     }
     if (typeof item.activeBoardId === 'string' && item.activeBoardId.trim()) {
       activeBoardId = item.activeBoardId.trim();
+    }
+    if (typeof item.statusBoardFilter === 'string' && item.statusBoardFilter.trim()) {
+      statusBoardFilter = item.statusBoardFilter.trim();
     }
   }
 
@@ -306,7 +316,7 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env): PoolQuotaConfi
   }
   boards = boards.map((b, idx) => (idx === activeIdx ? active : b));
 
-  return syncLegacyFields(boards, active.id, compactQuota);
+  return syncLegacyFields(boards, active.id, compactQuota, statusBoardFilter);
 };
 
 const writeFileSecure = (filePath: string, content: string): void => {
@@ -357,6 +367,7 @@ export const saveConfig = (
     compactQuota: boolean;
     clearPasscode: boolean;
     activeBoardId: string;
+    statusBoardFilter: string;
     enabled: boolean;
   }>,
   env: NodeJS.ProcessEnv = process.env,
@@ -390,8 +401,11 @@ export const saveConfig = (
     ? patch.activeBoardId.trim()
     : getActiveBoard(current).id;
   const nextCompact = typeof patch.compactQuota === 'boolean' ? patch.compactQuota : current.compactQuota;
+  const nextFilter = typeof patch.statusBoardFilter === 'string' && patch.statusBoardFilter.trim()
+    ? patch.statusBoardFilter.trim()
+    : current.statusBoardFilter;
 
-  return persistFullConfig(syncLegacyFields(boards, nextActiveId, nextCompact), env);
+  return persistFullConfig(syncLegacyFields(boards, nextActiveId, nextCompact, nextFilter), env);
 };
 
 export const upsertBoard = (
@@ -448,7 +462,7 @@ export const upsertBoard = (
   }
 
   const nextActiveId = input.setActive !== false ? savedBoard.id : getActiveBoard(current).id;
-  const next = persistFullConfig(syncLegacyFields(boards, nextActiveId, current.compactQuota), env);
+  const next = persistFullConfig(syncLegacyFields(boards, nextActiveId, current.compactQuota, current.statusBoardFilter), env);
   return { config: next, board: savedBoard };
 };
 
@@ -472,7 +486,7 @@ export const deleteBoard = (
   const nextActiveId = filtered.some((b) => b.id === current.activeBoardId)
     ? (current.activeBoardId ?? filtered[0]!.id)
     : filtered[0]!.id;
-  return persistFullConfig(syncLegacyFields(filtered, nextActiveId, current.compactQuota), env);
+  return persistFullConfig(syncLegacyFields(filtered, nextActiveId, current.compactQuota, current.statusBoardFilter), env);
 };
 
 export const setActiveBoard = (
@@ -485,7 +499,7 @@ export const setActiveBoard = (
   if (!found) {
     throw new Error(`未找到看板：${boardId}`);
   }
-  return persistFullConfig(syncLegacyFields(boards, found.id, current.compactQuota), env);
+  return persistFullConfig(syncLegacyFields(boards, found.id, current.compactQuota, current.statusBoardFilter), env);
 };
 
 export const toPublicBoard = (b: PoolBoardConfig): PublicPoolBoardConfig => ({

@@ -22,6 +22,7 @@ export interface PoolQuotaConfig {
   showAis: boolean;
   compactQuota: boolean;
   activeBoardId?: string;
+  statusBoardFilter?: string; // 'all' | boardId
   boards?: PoolBoardConfig[];
 }
 

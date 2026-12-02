@@ -247,7 +247,7 @@ describe('multi-board config & views', () => {
     expect(Object.keys(quota.usage?.models ?? {})).toContain('gemini-4-neon');
 
     const status = buildMultiBoardStatusView(entries, cfg.boards![0]!, null, cfg);
-    expect(status.controls?.some((c) => c.id === 'cycle-board')).toBe(true);
+    expect(status.controls?.some((c) => c.id === 'select-status-board' && c.kind === 'select')).toBe(true);
     expect(status.rows.some((r) => r.kind === 'line' && r.label.includes('Xero05'))).toBe(true);
   });
 

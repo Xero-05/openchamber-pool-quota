@@ -300,7 +300,12 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
     if (pathname === '/status' && method === 'GET') {
       const cfg = getConfig();
       const boards = getEnabledBoards(cfg);
-      const activeBoard = getActiveBoard(cfg);
+      const filterId = cfg.statusBoardFilter && boards.some((b) => b.id === cfg.statusBoardFilter)
+        ? cfg.statusBoardFilter
+        : 'all';
+      const targetBoard = filterId !== 'all'
+        ? (boards.find((b) => b.id === filterId) ?? getActiveBoard(cfg))
+        : getActiveBoard(cfg);
       const entries = await Promise.all(
         boards.map(async (board) => ({
           board,
@@ -308,11 +313,11 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
         })),
       );
       let activeHistory = null;
-      const activeEntry = entries.find((e) => e.board.id === activeBoard.id) ?? entries[0];
-      if (activeEntry?.result.ok) {
-        const firstAccountId = activeEntry.result.data.antigravity?.accounts?.[0]?.id;
+      const targetEntry = entries.find((e) => e.board.id === targetBoard.id) ?? entries[0];
+      if (filterId !== 'all' && targetEntry?.result.ok) {
+        const firstAccountId = targetEntry.result.data.antigravity?.accounts?.[0]?.id;
         if (firstAccountId) {
-          const histRes = await fetchAntigravityHistory(activeEntry.board, {
+          const histRes = await fetchAntigravityHistory(targetEntry.board, {
             accountId: firstAccountId,
             window: '5h',
             range: '24h',
@@ -320,7 +325,7 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
           if (histRes.ok) activeHistory = histRes.data;
         }
       }
-      sendJson(res, 200, buildMultiBoardStatusView(entries, activeEntry?.board ?? activeBoard, activeHistory, cfg));
+      sendJson(res, 200, buildMultiBoardStatusView(entries, targetEntry?.board ?? targetBoard, activeHistory, cfg));
       return;
     }
 
@@ -328,14 +333,22 @@ export const createServiceHandler = (options: ServiceHandlerOptions) => {
       const body = parseJsonObject(await readBody(req));
       const actionId = typeof body.id === 'string' ? body.id : '';
       const value = typeof body.value === 'string' ? body.value : undefined;
+      if (actionId === 'select-status-board') {
+        const nextFilter = value && value.trim() ? value.trim() : 'all';
+        persistConfig({ statusBoardFilter: nextFilter });
+        sendJson(res, 200, { ok: true, statusBoardFilter: nextFilter });
+        return;
+      }
       if (actionId === 'toggle-ais') {
         const current = getConfig();
-        const activeBoard = getActiveBoard(current);
+        const filterBoard = current.statusBoardFilter && current.statusBoardFilter !== 'all'
+          ? getActiveBoard(current, current.statusBoardFilter)
+          : getActiveBoard(current);
         const nextShowAis = value !== undefined
           ? (value === 'on' || value === 'true')
-          : !activeBoard.showAis;
-        persistConfig({ boardId: activeBoard.id, showAis: nextShowAis });
-        clearBoardCache(activeBoard);
+          : !filterBoard.showAis;
+        persistConfig({ boardId: filterBoard.id, showAis: nextShowAis });
+        clearBoardCache(filterBoard);
         sendJson(res, 200, { ok: true, showAis: nextShowAis });
         return;
       }

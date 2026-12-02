@@ -359,14 +359,16 @@ var getEnabledBoards = (cfg) => {
   const enabled = boards.filter((b) => b.enabled);
   return enabled.length > 0 ? enabled : [getActiveBoard(cfg)];
 };
-var syncLegacyFields = (boards, activeBoardId, compactQuota) => {
+var syncLegacyFields = (boards, activeBoardId, compactQuota, statusBoardFilter) => {
   const active = boards.find((b) => b.id === activeBoardId) ?? boards[0];
+  const normalizedFilter = statusBoardFilter && (statusBoardFilter === "all" || boards.some((b) => b.id === statusBoardFilter)) ? statusBoardFilter : "all";
   return {
     url: active.url,
     passcode: active.passcode,
     showAis: active.showAis,
     compactQuota,
     activeBoardId: active.id,
+    statusBoardFilter: normalizedFilter,
     boards
   };
 };
@@ -393,6 +395,7 @@ var loadConfig = (env = process.env) => {
   let compactQuota = DEFAULT_CONFIG.compactQuota;
   let boards = null;
   let activeBoardId = DEFAULT_BOARD_ID;
+  let statusBoardFilter = "all";
   for (const item of ordered) {
     if (typeof item.url === "string" && item.url.trim()) {
       try {
@@ -416,6 +419,9 @@ var loadConfig = (env = process.env) => {
     }
     if (typeof item.activeBoardId === "string" && item.activeBoardId.trim()) {
       activeBoardId = item.activeBoardId.trim();
+    }
+    if (typeof item.statusBoardFilter === "string" && item.statusBoardFilter.trim()) {
+      statusBoardFilter = item.statusBoardFilter.trim();
     }
   }
   if (!boards) {
@@ -450,7 +456,7 @@ var loadConfig = (env = process.env) => {
     compactQuota = envCompact;
   }
   boards = boards.map((b, idx) => idx === activeIdx ? active : b);
-  return syncLegacyFields(boards, active.id, compactQuota);
+  return syncLegacyFields(boards, active.id, compactQuota, statusBoardFilter);
 };
 var writeFileSecure = (filePath, content) => {
   const dir = path.dirname(filePath);
@@ -510,7 +516,8 @@ var saveConfig = (patch, env = process.env) => {
   boards[idx] = target;
   const nextActiveId = patch.activeBoardId?.trim() && boards.some((b) => b.id === patch.activeBoardId?.trim()) ? patch.activeBoardId.trim() : getActiveBoard(current).id;
   const nextCompact = typeof patch.compactQuota === "boolean" ? patch.compactQuota : current.compactQuota;
-  return persistFullConfig(syncLegacyFields(boards, nextActiveId, nextCompact), env);
+  const nextFilter = typeof patch.statusBoardFilter === "string" && patch.statusBoardFilter.trim() ? patch.statusBoardFilter.trim() : current.statusBoardFilter;
+  return persistFullConfig(syncLegacyFields(boards, nextActiveId, nextCompact, nextFilter), env);
 };
 var upsertBoard = (input, env = process.env) => {
   const current = loadConfig(env);
@@ -550,7 +557,7 @@ var upsertBoard = (input, env = process.env) => {
     boards.push(savedBoard);
   }
   const nextActiveId = input.setActive !== false ? savedBoard.id : getActiveBoard(current).id;
-  const next = persistFullConfig(syncLegacyFields(boards, nextActiveId, current.compactQuota), env);
+  const next = persistFullConfig(syncLegacyFields(boards, nextActiveId, current.compactQuota, current.statusBoardFilter), env);
   return { config: next, board: savedBoard };
 };
 var deleteBoard = (boardId, env = process.env) => {
@@ -567,7 +574,7 @@ var deleteBoard = (boardId, env = process.env) => {
     filtered[0] = { ...filtered[0], enabled: true };
   }
   const nextActiveId = filtered.some((b) => b.id === current.activeBoardId) ? current.activeBoardId ?? filtered[0].id : filtered[0].id;
-  return persistFullConfig(syncLegacyFields(filtered, nextActiveId, current.compactQuota), env);
+  return persistFullConfig(syncLegacyFields(filtered, nextActiveId, current.compactQuota, current.statusBoardFilter), env);
 };
 var setActiveBoard = (boardId, env = process.env) => {
   const current = loadConfig(env);
@@ -576,7 +583,7 @@ var setActiveBoard = (boardId, env = process.env) => {
   if (!found) {
     throw new Error(`未找到看板：${boardId}`);
   }
-  return persistFullConfig(syncLegacyFields(boards, found.id, current.compactQuota), env);
+  return persistFullConfig(syncLegacyFields(boards, found.id, current.compactQuota, current.statusBoardFilter), env);
 };
 var toPublicBoard = (b) => ({
   id: b.id,
@@ -1795,28 +1802,43 @@ var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
       compactQuota: cfg.compactQuota
     });
   }
+  const filterVal = cfg.statusBoardFilter && entries.some((e) => e.board.id === cfg.statusBoardFilter) ? cfg.statusBoardFilter : "all";
+  const selectControl = {
+    kind: "select",
+    id: "select-status-board",
+    label: "显示看板",
+    value: filterVal,
+    options: [
+      { value: "all", label: `全部 (${entries.length})` },
+      ...entries.map(({ board }) => ({
+        value: board.id,
+        label: truncate(board.name, 28)
+      }))
+    ]
+  };
+  if (filterVal !== "all") {
+    const picked = entries.find((e) => e.board.id === filterVal);
+    const singleView = picked.result.ok ? buildStatusView(picked.result.data, activeHistory, {
+      url: picked.board.url,
+      passcode: picked.board.passcode,
+      showAis: picked.board.showAis,
+      compactQuota: cfg.compactQuota
+    }) : buildStatusErrorView({ url: picked.board.url, passcode: picked.board.passcode, showAis: picked.board.showAis, compactQuota: cfg.compactQuota }, picked.result.message, picked.result.code);
+    return {
+      rows: singleView.rows,
+      controls: [
+        selectControl,
+        { kind: "button", id: "refresh", label: "刷新" }
+      ]
+    };
+  }
   const rows = [];
   const alerts = [];
   const pushRow = (row) => {
     if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX)
       rows.push(row);
   };
-  const onlineCount = entries.filter((e) => e.result.ok).length;
-  pushRow({
-    kind: "line",
-    id: "pool-multi-header",
-    label: `多看板 (${onlineCount}/${entries.length})`,
-    dot: onlineCount === entries.length ? "success" : onlineCount > 0 ? "warning" : "error",
-    value: `当前：${activeBoard.name}${activeBoard.showAis ? " · AIS开" : ""}`,
-    actions: [
-      {
-        kind: "switch",
-        id: "toggle-ais",
-        label: `${activeBoard.name} 显示 AIS`,
-        checked: activeBoard.showAis
-      }
-    ]
-  });
+  const maxBoardRows = Math.max(2, Math.floor((GUEST_STATUS_VIEW_ROWS_MAX - 2) / entries.length));
   for (const { board, result } of entries) {
     const bId = toKebabId(board.id, "board");
     if (!result.ok) {
@@ -1832,6 +1854,7 @@ var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
       continue;
     }
     const ag = result.data.antigravity;
+    const ais = result.data.aistudio;
     const primary = ag?.accounts?.[0];
     const wins = primary?.windows ?? [];
     const sorted = [...wins].sort((a, b) => {
@@ -1839,9 +1862,9 @@ var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
       const ib = WINDOW_ORDER2.indexOf(b.key);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-    const isActive = board.id === activeBoard.id;
-    const maxWins = isActive ? Math.min(4, sorted.length) : Math.min(2, sorted.length);
-    for (const win of sorted.slice(0, maxWins)) {
+    const hasAisRow = board.showAis && ais?.online;
+    const agBudget = Math.max(1, maxBoardRows - (hasAisRow ? 1 : 0));
+    for (const win of sorted.slice(0, agBudget)) {
       const rem = clampPercent(win.remaining_percent);
       const tone = toneForRemaining(rem);
       const resetPart = win.reset_at_ms > 0 ? ` · ${formatCountdown(win.reset_at_ms)}` : "";
@@ -1857,26 +1880,21 @@ var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
       if (rem < 20)
         alerts.push(`${board.name} ${shortWin} 仅剩 ${formatPercent(rem)}`);
     }
-  }
-  const geminiSeries = activeHistory?.series?.find((s) => s.key === "gemini_5h" && s.points.length >= 2) ?? activeHistory?.series?.find((s) => s.points.length >= 2);
-  if (geminiSeries) {
-    const vals = geminiSeries.points.map((pt) => clampPercent(pt[1])).slice(-GUEST_STATUS_VIEW_CHART_POINTS_MAX);
-    const step = activeHistory?.sample_step_sec && activeHistory.sample_step_sec > 0 && activeHistory.sample_step_sec <= 3600 ? activeHistory.sample_step_sec : 900;
-    const latest = vals[vals.length - 1] ?? 0;
-    pushRow({
-      kind: "line",
-      id: "ag-trend-24h",
-      label: truncate(`${activeBoard.name} 趋势`, 40),
-      content: {
-        kind: "chart",
-        values: vals,
-        max: 100,
-        tone: toneForRemaining(latest) === "success" ? "accent" : toneForRemaining(latest),
-        unit: "percent",
-        step
-      },
-      value: `${geminiSeries.label} ${formatPercent(latest)}`
-    });
+    if (hasAisRow && ais) {
+      const aisModels = Array.isArray(ais.models) ? ais.models.filter((m) => m.eligible_accounts > 0) : [];
+      const minPct = aisModels.length > 0 ? Math.min(...aisModels.map((m) => clampPercent(m.effective_percent))) : 100;
+      const ready = ais.account_counts?.ready ?? 0;
+      const enabled = ais.account_counts?.enabled ?? 0;
+      const tone = toneForRemaining(minPct);
+      pushRow({
+        kind: "line",
+        id: `b-${bId}-ais`,
+        label: truncate(`${board.name} AIS`, 40),
+        content: { kind: "bar", value: minPct, tone },
+        value: truncate(`${ready}/${enabled}号 · ${formatPercent(minPct)}`, 80),
+        valueTone: tone === "success" ? "default" : tone
+      });
+    }
   }
   if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX - (alerts.length > 0 ? 1 : 0)) {
     pushRow({
@@ -1885,10 +1903,10 @@ var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
       label: "打开看板",
       content: {
         kind: "chips",
-        chips: entries.slice(0, 4).map(({ board }) => ({
+        chips: entries.slice(0, 6).map(({ board }) => ({
           id: `open-${toKebabId(board.id, "b")}`,
           label: truncate(board.name, 20),
-          tone: board.id === activeBoard.id ? "accent" : "info",
+          tone: "accent",
           url: board.url
         }))
       }
@@ -1905,7 +1923,7 @@ var buildMultiBoardStatusView = (entries, activeBoard, activeHistory, cfg) => {
   return {
     rows,
     controls: [
-      { kind: "button", id: "cycle-board", label: "切换看板" },
+      selectControl,
       { kind: "button", id: "refresh", label: "刷新" }
     ]
   };
@@ -2114,17 +2132,18 @@ var createServiceHandler = (options) => {
     if (pathname === "/status" && method === "GET") {
       const cfg = getConfig();
       const boards = getEnabledBoards(cfg);
-      const activeBoard = getActiveBoard(cfg);
+      const filterId = cfg.statusBoardFilter && boards.some((b) => b.id === cfg.statusBoardFilter) ? cfg.statusBoardFilter : "all";
+      const targetBoard = filterId !== "all" ? boards.find((b) => b.id === filterId) ?? getActiveBoard(cfg) : getActiveBoard(cfg);
       const entries = await Promise.all(boards.map(async (board) => ({
         board,
         result: await fetchBoardSnapshot(board)
       })));
       let activeHistory = null;
-      const activeEntry = entries.find((e) => e.board.id === activeBoard.id) ?? entries[0];
-      if (activeEntry?.result.ok) {
-        const firstAccountId = activeEntry.result.data.antigravity?.accounts?.[0]?.id;
+      const targetEntry = entries.find((e) => e.board.id === targetBoard.id) ?? entries[0];
+      if (filterId !== "all" && targetEntry?.result.ok) {
+        const firstAccountId = targetEntry.result.data.antigravity?.accounts?.[0]?.id;
         if (firstAccountId) {
-          const histRes = await fetchAntigravityHistory(activeEntry.board, {
+          const histRes = await fetchAntigravityHistory(targetEntry.board, {
             accountId: firstAccountId,
             window: "5h",
             range: "24h"
@@ -2133,19 +2152,25 @@ var createServiceHandler = (options) => {
             activeHistory = histRes.data;
         }
       }
-      sendJson(res, 200, buildMultiBoardStatusView(entries, activeEntry?.board ?? activeBoard, activeHistory, cfg));
+      sendJson(res, 200, buildMultiBoardStatusView(entries, targetEntry?.board ?? targetBoard, activeHistory, cfg));
       return;
     }
     if (pathname === "/status" && method === "POST") {
       const body = parseJsonObject(await readBody(req));
       const actionId = typeof body.id === "string" ? body.id : "";
       const value = typeof body.value === "string" ? body.value : undefined;
+      if (actionId === "select-status-board") {
+        const nextFilter = value && value.trim() ? value.trim() : "all";
+        persistConfig({ statusBoardFilter: nextFilter });
+        sendJson(res, 200, { ok: true, statusBoardFilter: nextFilter });
+        return;
+      }
       if (actionId === "toggle-ais") {
         const current = getConfig();
-        const activeBoard = getActiveBoard(current);
-        const nextShowAis = value !== undefined ? value === "on" || value === "true" : !activeBoard.showAis;
-        persistConfig({ boardId: activeBoard.id, showAis: nextShowAis });
-        clearBoardCache(activeBoard);
+        const filterBoard = current.statusBoardFilter && current.statusBoardFilter !== "all" ? getActiveBoard(current, current.statusBoardFilter) : getActiveBoard(current);
+        const nextShowAis = value !== undefined ? value === "on" || value === "true" : !filterBoard.showAis;
+        persistConfig({ boardId: filterBoard.id, showAis: nextShowAis });
+        clearBoardCache(filterBoard);
         sendJson(res, 200, { ok: true, showAis: nextShowAis });
         return;
       }

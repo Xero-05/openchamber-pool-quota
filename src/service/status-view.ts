@@ -335,30 +335,58 @@ export const buildMultiBoardStatusView = (
     });
   }
 
+  const filterVal = cfg.statusBoardFilter && entries.some((e) => e.board.id === cfg.statusBoardFilter)
+    ? cfg.statusBoardFilter
+    : 'all';
+
+  const selectControl = {
+    kind: 'select' as const,
+    id: 'select-status-board',
+    label: '显示看板',
+    value: filterVal,
+    options: [
+      { value: 'all', label: `全部 (${entries.length})` },
+      ...entries.map(({ board }) => ({
+        value: board.id,
+        label: truncate(board.name, 28),
+      })),
+    ],
+  };
+
+  // Single-board focus mode selected from dropdown -> full rich single-board view + dropdown control
+  if (filterVal !== 'all') {
+    const picked = entries.find((e) => e.board.id === filterVal)!;
+    const singleView = picked.result.ok
+      ? buildStatusView(picked.result.data, activeHistory, {
+          url: picked.board.url,
+          passcode: picked.board.passcode,
+          showAis: picked.board.showAis,
+          compactQuota: cfg.compactQuota,
+        })
+      : buildStatusErrorView(
+          { url: picked.board.url, passcode: picked.board.passcode, showAis: picked.board.showAis, compactQuota: cfg.compactQuota },
+          picked.result.message,
+          picked.result.code,
+        );
+    return {
+      rows: singleView.rows,
+      controls: [
+        selectControl,
+        { kind: 'button', id: 'refresh', label: '刷新' },
+      ],
+    };
+  }
+
+  // "All boards" simultaneous compact overview
   const rows: GuestStatusRow[] = [];
   const alerts: string[] = [];
   const pushRow = (row: GuestStatusRow): void => {
     if (rows.length < GUEST_STATUS_VIEW_ROWS_MAX) rows.push(row);
   };
 
-  const onlineCount = entries.filter((e) => e.result.ok).length;
-  pushRow({
-    kind: 'line',
-    id: 'pool-multi-header',
-    label: `多看板 (${onlineCount}/${entries.length})`,
-    dot: onlineCount === entries.length ? 'success' : onlineCount > 0 ? 'warning' : 'error',
-    value: `当前：${activeBoard.name}${activeBoard.showAis ? ' · AIS开' : ''}`,
-    actions: [
-      {
-        kind: 'switch',
-        id: 'toggle-ais',
-        label: `${activeBoard.name} 显示 AIS`,
-        checked: activeBoard.showAis,
-      },
-    ],
-  });
+  // Reserve 1 row for board links + 1 for alerts; divide remaining fairly across boards
+  const maxBoardRows = Math.max(2, Math.floor((GUEST_STATUS_VIEW_ROWS_MAX - 2) / entries.length));
 
-  // Per-board compact summary bars (Gemini 5h + Gemini 7d for each board)
   for (const { board, result } of entries) {
     const bId = toKebabId(board.id, 'board');
     if (!result.ok) {
@@ -375,6 +403,7 @@ export const buildMultiBoardStatusView = (
     }
 
     const ag = result.data.antigravity;
+    const ais = result.data.aistudio;
     const primary = ag?.accounts?.[0];
     const wins = primary?.windows ?? [];
     const sorted = [...wins].sort((a, b) => {
@@ -383,9 +412,10 @@ export const buildMultiBoardStatusView = (
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
 
-    const isActive = board.id === activeBoard.id;
-    const maxWins = isActive ? Math.min(4, sorted.length) : Math.min(2, sorted.length);
-    for (const win of sorted.slice(0, maxWins)) {
+    const hasAisRow = board.showAis && ais?.online;
+    const agBudget = Math.max(1, maxBoardRows - (hasAisRow ? 1 : 0));
+
+    for (const win of sorted.slice(0, agBudget)) {
       const rem = clampPercent(win.remaining_percent);
       const tone = toneForRemaining(rem);
       const resetPart = win.reset_at_ms > 0 ? ` · ${formatCountdown(win.reset_at_ms)}` : '';
@@ -408,31 +438,24 @@ export const buildMultiBoardStatusView = (
       });
       if (rem < 20) alerts.push(`${board.name} ${shortWin} 仅剩 ${formatPercent(rem)}`);
     }
-  }
 
-  // Active board 24h trend sparkline
-  const geminiSeries = activeHistory?.series?.find((s) => s.key === 'gemini_5h' && s.points.length >= 2)
-    ?? activeHistory?.series?.find((s) => s.points.length >= 2);
-  if (geminiSeries) {
-    const vals = geminiSeries.points.map((pt) => clampPercent(pt[1])).slice(-GUEST_STATUS_VIEW_CHART_POINTS_MAX);
-    const step = activeHistory?.sample_step_sec && activeHistory.sample_step_sec > 0 && activeHistory.sample_step_sec <= 3600
-      ? activeHistory.sample_step_sec
-      : 900;
-    const latest = vals[vals.length - 1] ?? 0;
-    pushRow({
-      kind: 'line',
-      id: 'ag-trend-24h',
-      label: truncate(`${activeBoard.name} 趋势`, 40),
-      content: {
-        kind: 'chart',
-        values: vals,
-        max: 100,
-        tone: toneForRemaining(latest) === 'success' ? 'accent' : toneForRemaining(latest),
-        unit: 'percent',
-        step,
-      },
-      value: `${geminiSeries.label} ${formatPercent(latest)}`,
-    });
+    if (hasAisRow && ais) {
+      const aisModels = Array.isArray(ais.models) ? ais.models.filter((m) => m.eligible_accounts > 0) : [];
+      const minPct = aisModels.length > 0
+        ? Math.min(...aisModels.map((m) => clampPercent(m.effective_percent)))
+        : 100;
+      const ready = ais.account_counts?.ready ?? 0;
+      const enabled = ais.account_counts?.enabled ?? 0;
+      const tone = toneForRemaining(minPct);
+      pushRow({
+        kind: 'line',
+        id: `b-${bId}-ais`,
+        label: truncate(`${board.name} AIS`, 40),
+        content: { kind: 'bar', value: minPct, tone },
+        value: truncate(`${ready}/${enabled}号 · ${formatPercent(minPct)}`, 80),
+        valueTone: tone === 'success' ? 'default' : tone,
+      });
+    }
   }
 
   // Quick-open chips for all boards
@@ -443,10 +466,10 @@ export const buildMultiBoardStatusView = (
       label: '打开看板',
       content: {
         kind: 'chips',
-        chips: entries.slice(0, 4).map(({ board }) => ({
+        chips: entries.slice(0, 6).map(({ board }) => ({
           id: `open-${toKebabId(board.id, 'b')}`,
           label: truncate(board.name, 20),
-          tone: board.id === activeBoard.id ? 'accent' : 'info',
+          tone: 'accent',
           url: board.url,
         })),
       },
@@ -465,7 +488,7 @@ export const buildMultiBoardStatusView = (
   return {
     rows,
     controls: [
-      { kind: 'button', id: 'cycle-board', label: '切换看板' },
+      selectControl,
       { kind: 'button', id: 'refresh', label: '刷新' },
     ],
   };
